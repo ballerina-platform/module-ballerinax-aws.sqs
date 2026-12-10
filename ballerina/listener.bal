@@ -15,6 +15,7 @@
 // under the License.
 
 import ballerina/jballerina.java;
+import ballerinax/aws;
 
 # Represents an AWS SQS Listener endpoint that can be used to receive messages from an SQS queue.
 public isolated class Listener {
@@ -24,6 +25,7 @@ public isolated class Listener {
     # + pollingConfig - Default polling behavior for all services (can be overridden per service)
     # + return - An `Error` if the initialization failed, nil otherwise
     public isolated function init(ConnectionConfig connectionConfig, PollingConfig pollingConfig = {}) returns Error? {
+        aws:logInsecureClientConfig(connectionConfig?.secureSocket, "aws.sqs");
         return self.initListener(connectionConfig, pollingConfig);
     }
 

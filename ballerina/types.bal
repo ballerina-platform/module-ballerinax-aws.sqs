@@ -28,6 +28,8 @@ import ballerinax/aws.auth;
 # + endpoint - Optional endpoint options: FIPS/dualstack variants, or a custom
 # endpoint override (e.g. LocalStack, VPC interface endpoints)
 public type ConnectionConfig record {|
+    // Shared client settings: proxy, secureSocket, timeout, retryConfig and poolConfig
+    *aws:ClientConfig;
     auth:AuthConfig auth;
     aws:Region|string region;
     aws:EndpointConfig endpoint?;
