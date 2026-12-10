@@ -16,11 +16,15 @@
 
 package io.ballerina.lib.aws.sqs.listener;
 
+import java.time.Duration;
 import java.util.Objects;
 
+import io.ballerina.lib.aws.ClientSettings;
 import io.ballerina.lib.aws.sqs.CommonUtils;
 import io.ballerina.lib.aws.sqs.client.NativeClientAdaptor;
 import io.ballerina.runtime.api.Environment;
+import io.ballerina.runtime.api.utils.StringUtils;
+import io.ballerina.runtime.api.values.BDecimal;
 import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
@@ -43,6 +47,8 @@ public final class Listener {
     static final String NATIVE_STOPPED = "native.stopped";
     static final String NATIVE_SERVICE = "native.service";
     static final String NATIVE_RECEIVER = "native.receiver";
+    private static final BString TIMEOUT = StringUtils.fromString("timeout");
+    static final String NATIVE_CLIENT_TIMEOUT = "native.client.timeout";
 
     private Listener() {
     }
@@ -58,6 +64,12 @@ public final class Listener {
         try {
             // parse and validate polling configuration before creating the client
             PollingConfig pollingCfg = new PollingConfig(pollingConfig);
+
+            // validate the shared client settings, and that the timeout leaves room for long polling
+            ClientSettings.from(connectionConfig);
+            Duration timeout = getTimeout(connectionConfig);
+            pollingCfg.validateTimeout(timeout);
+            bListener.addNativeData(NATIVE_CLIENT_TIMEOUT, timeout);
 
             // create the native SQS client
             SqsClient nativeSqsClient = NativeClientAdaptor.createSqsClient(connectionConfig);
@@ -82,6 +94,17 @@ public final class Listener {
             String msg = "Failed to initialize SQS listener: "
                     + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
             return CommonUtils.createError(msg, e);
+        }
+        return null;
+    }
+
+    /**
+     * Reads the optional {@code timeout} (in seconds) of the connection configuration. It has already been
+     * validated by {@link ClientSettings#from}, which keeps its value private to the shared library.
+     */
+    private static Duration getTimeout(BMap<BString, Object> connectionConfig) {
+        if (connectionConfig.get(TIMEOUT) instanceof BDecimal timeout) {
+            return Duration.ofNanos(timeout.decimalValue().movePointRight(9).longValue());
         }
         return null;
     }
@@ -114,6 +137,10 @@ public final class Listener {
 
             PollingConfig pollingConfig = (PollingConfig) bListener.getNativeData(NATIVE_POLLING_CONFIG);
             PollingConfig effectiveConfig = cfg.pollingConfig() != null ? cfg.pollingConfig() : pollingConfig;
+            if (cfg.pollingConfig() != null) {
+                // the listener-level config was validated at init; a service override has to be as well
+                effectiveConfig.validateTimeout((Duration) bListener.getNativeData(NATIVE_CLIENT_TIMEOUT));
+            }
 
             MessageDispatcher dispatcher = new MessageDispatcher(env, nativeService);
             MessageReceiver receiver = new MessageReceiver(

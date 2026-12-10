@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import io.ballerina.lib.aws.ClientConfigUtils;
 import io.ballerina.lib.aws.EndpointConfigUtils;
 import io.ballerina.lib.aws.auth.ProviderFactory;
 import io.ballerina.lib.aws.sqs.CommonUtils;
@@ -117,11 +118,12 @@ public class NativeClientAdaptor {
         }
     }
 
-    private static SqsClient buildSqsClient(ConnectionConfig connectionConfig) {
+    static SqsClient buildSqsClient(ConnectionConfig connectionConfig) {
         SqsClientBuilder builder = SqsClient.builder()
                 .region(connectionConfig.region())
                 .credentialsProvider(connectionConfig.credentialsProvider());
         EndpointConfigUtils.applyEndpointConfig(builder, connectionConfig.endpointConfig());
+        ClientConfigUtils.applyClientConfig(builder, connectionConfig.settings());
         return builder.build();
     }
 
