@@ -174,3 +174,9 @@ groupId = "org.reactivestreams"
 artifactId = "reactive-streams"
 version = "1.0.4"
 path = "./lib/reactive-streams-1.0.4.jar"
+
+[[platform.java21.dependency]]
+groupId = "commons-codec"
+artifactId = "commons-codec"
+version = "1.17.1"
+path = "./lib/commons-codec-1.17.1.jar"
