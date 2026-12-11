@@ -200,3 +200,18 @@ function testReceiveWaitTimeBelowTimeoutIsSent() returns error? {
     }
     check sqsClient->close();
 }
+
+@test:Config {groups: ["client-settings"]}
+function testTimeoutComparedAtMillisecondPrecision() returns error? {
+    // The SDK applies the timeout in whole milliseconds, so 20.0001 seconds takes effect as exactly 20 seconds.
+    Listener|Error subMillisecond = newStubListener(20.0001, 20);
+    test:assertTrue(subMillisecond is Error, "a timeout within a millisecond of the wait time must fail at init");
+    Listener oneMillisecond = check newStubListener(20.001, 20);
+    check oneMillisecond.immediateStop();
+
+    Client sqsClient = check newStubClientWithTimeout(5.0001);
+    Message[]|Error result = sqsClient->receiveMessage(STUB_QUEUE_URL, waitTimeSeconds = 5);
+    test:assertTrue(result is Error && result.message().includes("'waitTimeSeconds'"),
+            "a wait time within a millisecond of the timeout must fail before sending");
+    check sqsClient->close();
+}

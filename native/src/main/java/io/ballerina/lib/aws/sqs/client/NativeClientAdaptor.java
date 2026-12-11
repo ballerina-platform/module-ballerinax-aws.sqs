@@ -131,11 +131,14 @@ public class NativeClientAdaptor {
      * Reads the optional {@code timeout} (in seconds) of a connection configuration whose client settings
      * are already validated by {@code ClientSettings.from}, which keeps its value private to the shared library.
      *
+     * The value is truncated to whole milliseconds, as the SDK's HTTP client applies it, so that it is compared
+     * with a wait time the way it takes effect.
+     *
      * @return the timeout, or {@code null} when it is not set
      */
     public static Duration getTimeout(BMap<BString, Object> bConnectionConfig) {
         if (bConnectionConfig.get(TIMEOUT) instanceof BDecimal timeout) {
-            return Duration.ofNanos(timeout.decimalValue().movePointRight(9).longValue());
+            return Duration.ofMillis(timeout.decimalValue().movePointRight(3).longValue());
         }
         return null;
     }
