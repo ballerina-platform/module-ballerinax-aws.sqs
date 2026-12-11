@@ -214,4 +214,14 @@ function testTimeoutComparedAtMillisecondPrecision() returns error? {
     test:assertTrue(result is Error && result.message().includes("'waitTimeSeconds'"),
             "a wait time within a millisecond of the timeout must fail before sending");
     check sqsClient->close();
+
+    // The shared library rounds to nanoseconds first, so 5.0009999996 seconds takes effect as 5001 milliseconds.
+    Listener roundedUp = check newStubListener(5.0009999996, 5);
+    check roundedUp.immediateStop();
+    Client roundedUpClient = check newStubClientWithTimeout(5.0009999996);
+    Message[]|Error sent = roundedUpClient->receiveMessage(STUB_QUEUE_URL, waitTimeSeconds = 5);
+    if sent is Error {
+        test:assertFalse(sent.message().includes("'waitTimeSeconds'"), sent.message());
+    }
+    check roundedUpClient->close();
 }
