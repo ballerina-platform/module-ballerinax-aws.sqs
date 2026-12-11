@@ -167,3 +167,36 @@ function testServiceWaitTimeAboveTimeoutFailsAtAttach() returns error? {
     test:assertTrue(result is Error, "a service wait time not below the timeout must fail at attach");
     check sqsListener.immediateStop();
 }
+
+function newStubClientWithTimeout(decimal timeout) returns Client|error {
+    return new ({
+        region: aws:US_EAST_1,
+        auth: {accessKeyId: "AKIATEST", secretAccessKey: "secret"},
+        endpoint: {customEndpoint: STUB_SQS_URL},
+        secureSocket: {cert: STUB_CERT},
+        timeout
+    });
+}
+
+@test:Config {groups: ["client-settings"]}
+function testReceiveWaitTimeNotBelowTimeoutFails() returns error? {
+    Client sqsClient = check newStubClientWithTimeout(5);
+    foreach int waitTimeSeconds in [5, 10] {
+        Message[]|Error result = sqsClient->receiveMessage(STUB_QUEUE_URL, waitTimeSeconds = waitTimeSeconds);
+        test:assertTrue(result is Error, string `a wait time of ${waitTimeSeconds}s must fail with a 5s timeout`);
+        if result is Error {
+            test:assertTrue(result.message().includes("'waitTimeSeconds'"), result.message());
+        }
+    }
+    check sqsClient->close();
+}
+
+@test:Config {groups: ["client-settings"]}
+function testReceiveWaitTimeBelowTimeoutIsSent() returns error? {
+    Client sqsClient = check newStubClientWithTimeout(5);
+    Message[]|Error result = sqsClient->receiveMessage(STUB_QUEUE_URL, waitTimeSeconds = 2);
+    if result is Error {
+        test:assertFalse(result.message().includes("'waitTimeSeconds'"), result.message());
+    }
+    check sqsClient->close();
+}

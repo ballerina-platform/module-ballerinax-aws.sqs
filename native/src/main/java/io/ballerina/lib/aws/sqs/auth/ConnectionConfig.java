@@ -48,7 +48,7 @@ public record ConnectionConfig(Region region, AwsCredentialsProvider credentials
     }
 
     // The settings are validated first, and the credential provider's STS/SSO calls use them too.
-    private ConnectionConfig(BMap<BString, Object> bConnectionConfig, ClientSettings settings) {
+    public ConnectionConfig(BMap<BString, Object> bConnectionConfig, ClientSettings settings) {
         this(getRegion(bConnectionConfig),
                 ProviderFactory.buildProvider(bConnectionConfig.get(CONNECTION_CONFIG_AUTH_CONFIG), settings),
                 getEndpointConfig(bConnectionConfig), settings);

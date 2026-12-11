@@ -16,6 +16,7 @@
 
 package io.ballerina.lib.aws.sqs.client;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +44,7 @@ import io.ballerina.lib.aws.sqs.mappers.StartMessageMoveTaskMapper;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.values.BArray;
+import io.ballerina.runtime.api.values.BDecimal;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
@@ -87,12 +89,19 @@ import software.amazon.awssdk.services.sqs.model.UntagQueueRequest;
 public class NativeClientAdaptor {
     public static final String NATIVE_SQS_CLIENT = "nativeClient";
     public static final String NATIVE_CLIENT_CLOSED = "nativeClientClosed";
+    public static final String NATIVE_CLIENT_TIMEOUT = "nativeClientTimeout";
+    private static final BString TIMEOUT = StringUtils.fromString("timeout");
+    private static final BString WAIT_TIME_SECONDS = StringUtils.fromString("waitTimeSeconds");
 
     private NativeClientAdaptor() {
     }
 
-    public static SqsClient createSqsClient(BMap<BString, Object> bConnectionConfig) {
-        ConnectionConfig connectionConfig = new ConnectionConfig(bConnectionConfig);
+    /**
+     * Creates the native SQS client from a connection configuration that is already read, so that its
+     * client settings are validated only once. Ballerina resolves the signatures of this class at compile
+     * time, so they take this package's {@link ConnectionConfig} and not the shared library's types.
+     */
+    public static SqsClient createSqsClient(ConnectionConfig connectionConfig) {
         try {
             return buildSqsClient(connectionConfig);
         } catch (Exception e) {
@@ -118,6 +127,19 @@ public class NativeClientAdaptor {
         }
     }
 
+    /**
+     * Reads the optional {@code timeout} (in seconds) of a connection configuration whose client settings
+     * are already validated by {@code ClientSettings.from}, which keeps its value private to the shared library.
+     *
+     * @return the timeout, or {@code null} when it is not set
+     */
+    public static Duration getTimeout(BMap<BString, Object> bConnectionConfig) {
+        if (bConnectionConfig.get(TIMEOUT) instanceof BDecimal timeout) {
+            return Duration.ofNanos(timeout.decimalValue().movePointRight(9).longValue());
+        }
+        return null;
+    }
+
     static SqsClient buildSqsClient(ConnectionConfig connectionConfig) {
         SqsClientBuilder builder = SqsClient.builder()
                 .region(connectionConfig.region())
@@ -136,6 +158,7 @@ public class NativeClientAdaptor {
             connectionConfig = new ConnectionConfig(bConnectionConfig);
             SqsClient nativeClient = buildSqsClient(connectionConfig);
             bClient.addNativeData(NATIVE_SQS_CLIENT, nativeClient);
+            bClient.addNativeData(NATIVE_CLIENT_TIMEOUT, getTimeout(bConnectionConfig));
         } catch (Exception e) {
             releaseProvider(connectionConfig, e);
             String errorMsg = String.format("Error occurred while initializing the SQS client: %s",
@@ -165,6 +188,10 @@ public class NativeClientAdaptor {
     public static Object receiveMessage(Environment env, BObject bClient, BString queueUrl,
             BMap<BString, Object> bConfig) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        String timeoutConflict = waitTimeConflict(bClient, bConfig);
+        if (timeoutConflict != null) {
+            return CommonUtils.createError(timeoutConflict);
+        }
 
         return env.yieldAndRun(() -> {
             try {
@@ -177,6 +204,25 @@ public class NativeClientAdaptor {
                 return CommonUtils.createError(msg, e);
             }
         });
+    }
+
+    /**
+     * Describes why a long-poll receive cannot complete within the client timeout, or returns null if it can.
+     * The timeout bounds the socket read, and the receive holds the connection open for the whole wait time,
+     * so a call with a wait time that is not below the timeout would only fail with a generic timeout error.
+     */
+    private static String waitTimeConflict(BObject bClient, BMap<BString, Object> bConfig) {
+        if (!(bClient.getNativeData(NATIVE_CLIENT_TIMEOUT) instanceof Duration timeout)
+                || bConfig == null || !bConfig.containsKey(WAIT_TIME_SECONDS)) {
+            return null;
+        }
+        long waitTimeSeconds = bConfig.getIntValue(WAIT_TIME_SECONDS);
+        if (timeout.compareTo(Duration.ofSeconds(waitTimeSeconds)) > 0) {
+            return null;
+        }
+        return "Invalid configuration: 'waitTimeSeconds' (" + waitTimeSeconds + " seconds) must be less than "
+                + "the client 'timeout' (" + timeout.toMillis() / 1000.0 + " seconds), as the timeout bounds "
+                + "the long-poll receive";
     }
 
     public static Object deleteMessage(Environment env, BObject bClient, BString queueUrl, BString receiptHandle) {

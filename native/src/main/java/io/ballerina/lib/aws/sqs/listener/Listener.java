@@ -21,10 +21,9 @@ import java.util.Objects;
 
 import io.ballerina.lib.aws.ClientSettings;
 import io.ballerina.lib.aws.sqs.CommonUtils;
+import io.ballerina.lib.aws.sqs.auth.ConnectionConfig;
 import io.ballerina.lib.aws.sqs.client.NativeClientAdaptor;
 import io.ballerina.runtime.api.Environment;
-import io.ballerina.runtime.api.utils.StringUtils;
-import io.ballerina.runtime.api.values.BDecimal;
 import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
@@ -47,7 +46,6 @@ public final class Listener {
     static final String NATIVE_STOPPED = "native.stopped";
     static final String NATIVE_SERVICE = "native.service";
     static final String NATIVE_RECEIVER = "native.receiver";
-    private static final BString TIMEOUT = StringUtils.fromString("timeout");
     static final String NATIVE_CLIENT_TIMEOUT = "native.client.timeout";
 
     private Listener() {
@@ -66,13 +64,14 @@ public final class Listener {
             PollingConfig pollingCfg = new PollingConfig(pollingConfig);
 
             // validate the shared client settings, and that the timeout leaves room for long polling
-            ClientSettings.from(connectionConfig);
-            Duration timeout = getTimeout(connectionConfig);
+            ClientSettings settings = ClientSettings.from(connectionConfig);
+            Duration timeout = NativeClientAdaptor.getTimeout(connectionConfig);
             pollingCfg.validateTimeout(timeout);
             bListener.addNativeData(NATIVE_CLIENT_TIMEOUT, timeout);
 
-            // create the native SQS client
-            SqsClient nativeSqsClient = NativeClientAdaptor.createSqsClient(connectionConfig);
+            // create the native SQS client with the already validated settings
+            SqsClient nativeSqsClient = NativeClientAdaptor.createSqsClient(new ConnectionConfig(connectionConfig,
+                    settings));
             // set the native client as native data in the listener object
             bListener.addNativeData(NativeClientAdaptor.NATIVE_SQS_CLIENT, nativeSqsClient);
 
@@ -94,17 +93,6 @@ public final class Listener {
             String msg = "Failed to initialize SQS listener: "
                     + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
             return CommonUtils.createError(msg, e);
-        }
-        return null;
-    }
-
-    /**
-     * Reads the optional {@code timeout} (in seconds) of the connection configuration. It has already been
-     * validated by {@link ClientSettings#from}, which keeps its value private to the shared library.
-     */
-    private static Duration getTimeout(BMap<BString, Object> connectionConfig) {
-        if (connectionConfig.get(TIMEOUT) instanceof BDecimal timeout) {
-            return Duration.ofNanos(timeout.decimalValue().movePointRight(9).longValue());
         }
         return null;
     }
