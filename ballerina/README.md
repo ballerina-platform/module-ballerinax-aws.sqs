@@ -165,6 +165,34 @@ sqs:Client sqsClient = check new ({
 });
 ```
 
+### Network and TLS settings
+
+`ConnectionConfig` also accepts the shared client settings of the [`ballerinax/aws`](https://central.ballerina.io/ballerinax/aws/latest) package (`aws:ClientConfig`), all optional. They apply to the SQS client and, when `auth` is an `auth:AssumeRoleConfig`, `auth:WebIdentityConfig` or `auth:SsoAuthConfig`, to the STS/SSO calls made by the credential provider. With `auth:DEFAULT_CREDENTIALS`, the SDK's default credential chain makes its own calls without these settings:
+
+| Field | Type | Description |
+|---|---|---|
+| `proxy` | `aws:ProxyConfig` | Forward proxy (`host`, `port`, optional `userName` and `password`) |
+| `secureSocket` | `aws:ClientSecureSocket` | TLS settings: `cert` is added to the default trust anchors, `key` is the client identity for mutual TLS, `verifyHostName`, and `enable` (`false` trusts every certificate; for development only) |
+| `timeout` | `decimal` | Connection and read timeout in seconds |
+| `retryConfig` | `aws:RetryConfig` | Retry `count`, `interval`, `maxWaitInterval` and `statusCodes` |
+| `poolConfig` | `aws:PoolConfig` | HTTP connection pool limits |
+
+```ballerina
+sqs:Client sqsClient = check new ({
+    region: aws:US_EAST_1,
+    auth: auth:DEFAULT_CREDENTIALS,
+    proxy: {host: "proxy.internal", port: 3128},
+    secureSocket: {cert: "/path/to/corporate-ca.pem"},
+    timeout: 60
+});
+```
+
+Invalid values (for example an out-of-range proxy port, an unreadable certificate file or a negative timeout) are returned as an `sqs:Error` at initialization. Setting `secureSocket.enable` to `false` disables certificate checks and logs a warning. See the [`ballerinax/aws` specification](https://github.com/ballerina-platform/module-ballerinax-aws/blob/master/docs/spec/spec.md) for the full details of each setting.
+
+> **Note:** The `timeout` bounds the read of every response, and a long-polling receive holds the connection open for the whole wait time. When `timeout` is set, it must be greater than the wait time, counting the `timeout` in whole milliseconds as the HTTP client applies it (for example, `5.0001` takes effect as 5 seconds): `waitTimeSeconds` (up to 20 seconds) of the `receiveMessage` calls of the client, and `waitTime` of the polling configuration of the `sqs:Listener`. The listener returns an `sqs:Error` at initialization (or when a service with its own polling configuration is attached) if the `timeout` is not greater than its `waitTime`. A `receiveMessage` call whose `waitTimeSeconds` is not less than the `timeout` returns an `sqs:Error` before the request is sent. When `waitTimeSeconds` is omitted, the queue's `ReceiveMessageWaitTimeSeconds` attribute (up to 20 seconds) applies instead, so the `timeout` must be greater than that too; this case cannot be checked before the call. Leave `timeout` unset to use the SDK default.
+
+> **Note:** `retryConfig` applies to every operation, including `sendMessage` and `sendMessageBatch`. When a send is retried after a failure whose request had already reached SQS, a standard queue can receive the message twice. Make consumers idempotent, or use a FIFO queue with message deduplication. FIFO deduplication only covers 5 minutes, so a retry sent later than that is not deduplicated, and consumers that must never process a message twice should still be idempotent.
+
 > **Note:** Beyond the three options above, the `auth` field also accepts `auth:AssumeRoleConfig` (STS assume-role), `auth:WebIdentityConfig` (web identity / OIDC), `auth:SsoAuthConfig` (IAM Identity Center), and `auth:ProcessAuthConfig` (external credential process). See the [`Ballerina AWS`](https://central.ballerina.io/ballerinax/aws/latest) documentation for details.
 
 ## Examples

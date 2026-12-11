@@ -5,6 +5,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+### Added
+- Add the `proxy`, `secureSocket`, `timeout`, `retryConfig` and `poolConfig` client settings to `ConnectionConfig` by including the shared `aws:ClientConfig` record, including the `secureSocket.key` setting for mutual TLS. They apply to the SQS client, the listener's SQS client and the STS/SSO calls of the assume-role, web identity and SSO credential options. A `timeout` that is not greater than the listener's polling `waitTime` is rejected at initialization. A `receiveMessage` call whose `waitTimeSeconds` is not less than the client `timeout` returns an error before the request is sent.
+
+### Changed
+- Requires Ballerina Swan Lake Update 13 (2201.13.0) or later, as `ballerinax/aws` 1.2.0 does.
+- Bundle `commons-codec`, which the SDK's HTTP client needs for proxy authentication.
+- Update the AWS SDK for Java to 2.42.0 and `ballerinax/aws` to 1.2.0.
+
 ## [5.0.0] - 2026-07-29
 
 This release revamps the connector's authentication and region configuration to use the shared

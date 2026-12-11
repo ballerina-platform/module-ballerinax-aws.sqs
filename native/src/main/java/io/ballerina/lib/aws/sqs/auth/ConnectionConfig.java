@@ -15,6 +15,7 @@
 // under the License.
 package io.ballerina.lib.aws.sqs.auth;
 
+import io.ballerina.lib.aws.ClientSettings;
 import io.ballerina.lib.aws.auth.ProviderFactory;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.values.BMap;
@@ -32,17 +33,25 @@ import software.amazon.awssdk.regions.Region;
  * sources (static keys, profile, STS assume-role, web identity, IAM Identity
  * Center, external process, and the default provider chain) with automatic
  * refresh of expiring credentials.
+ *
+ * <p>The shared {@code aws:ClientConfig} fields (proxy, secureSocket, timeout, retryConfig, poolConfig)
+ * are read into {@link ClientSettings}; invalid values fail here, before any credential provider is built.
  */
 public record ConnectionConfig(Region region, AwsCredentialsProvider credentialsProvider,
-        BMap<BString, Object> endpointConfig) {
+        BMap<BString, Object> endpointConfig, ClientSettings settings) {
     private static final BString CONNECTION_CONFIG_REGION = StringUtils.fromString("region");
     private static final BString CONNECTION_CONFIG_AUTH_CONFIG = StringUtils.fromString("auth");
     private static final BString CONNECTION_CONFIG_ENDPOINT = StringUtils.fromString("endpoint");
 
     public ConnectionConfig(BMap<BString, Object> bConnectionConfig) {
+        this(bConnectionConfig, ClientSettings.from(bConnectionConfig));
+    }
+
+    // The settings are validated first, and the credential provider's STS/SSO calls use them too.
+    public ConnectionConfig(BMap<BString, Object> bConnectionConfig, ClientSettings settings) {
         this(getRegion(bConnectionConfig),
-                ProviderFactory.buildProvider(bConnectionConfig.get(CONNECTION_CONFIG_AUTH_CONFIG)),
-                getEndpointConfig(bConnectionConfig));
+                ProviderFactory.buildProvider(bConnectionConfig.get(CONNECTION_CONFIG_AUTH_CONFIG), settings),
+                getEndpointConfig(bConnectionConfig), settings);
     }
 
     private static Region getRegion(BMap<BString, Object> bConnectionConfig) {

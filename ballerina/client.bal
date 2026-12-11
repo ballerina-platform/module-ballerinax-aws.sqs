@@ -15,6 +15,7 @@
 // under the License.
 
 import ballerina/jballerina.java;
+import ballerinax/aws;
 
 # The Amazon SQS API Client.
 #
@@ -28,6 +29,7 @@ public isolated client class Client {
     # + connectionConfig - The Amazon SQS client configuration
     # + return - The `sqs:Client` instance or `sqs:Error` if initialization fails
     public isolated function init(*ConnectionConfig connectionConfig) returns Error? {
+        aws:logInsecureClientConfig(connectionConfig?.secureSocket, "aws.sqs");
         return self.externInit(connectionConfig);
     }
 

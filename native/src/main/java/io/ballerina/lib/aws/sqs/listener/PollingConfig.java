@@ -17,6 +17,7 @@
 package io.ballerina.lib.aws.sqs.listener;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 
 import io.ballerina.lib.aws.sqs.CommonUtils;
 import io.ballerina.runtime.api.utils.StringUtils;
@@ -63,6 +64,29 @@ public record PollingConfig(
             throw createInvalidPollIntervalError(pollInterval);
         }
         return pollInterval.doubleValue();
+    }
+
+    /**
+     * Describes why a client timeout cannot be used with this wait time, or returns null if it can.
+     * The timeout bounds the socket read, and a long-poll receive holds the connection open for the whole
+     * wait time, so the timeout has to exceed it. A null timeout (not configured) is always fine.
+     */
+    String timeoutConflict(Duration timeout) {
+        if (timeout == null || timeout.compareTo(Duration.ofSeconds(waitTime)) > 0) {
+            return null;
+        }
+        return "Invalid configuration: 'timeout' (" + timeout.toMillis() / 1000.0 + " seconds) must be greater than "
+                + "the polling 'waitTime' (" + waitTime + " seconds), as the timeout bounds the long-poll receive";
+    }
+
+    /**
+     * Throws if the client timeout cannot be used with this wait time.
+     */
+    void validateTimeout(Duration timeout) {
+        String conflict = timeoutConflict(timeout);
+        if (conflict != null) {
+            throw CommonUtils.createError(conflict);
+        }
     }
 
     private static BError createInvalidPollIntervalError(Object pollInterval) {
