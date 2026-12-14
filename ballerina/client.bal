@@ -30,6 +30,7 @@ public isolated client class Client {
     # + return - The `sqs:Client` instance or `sqs:Error` if initialization fails
     public isolated function init(*ConnectionConfig connectionConfig) returns Error? {
         aws:logInsecureClientConfig(connectionConfig?.secureSocket, "aws.sqs");
+        aws:logInsecureClientConfig(connectionConfig?.credentialProviderConfig?.secureSocket, "aws.sqs");
         return self.externInit(connectionConfig);
     }
 

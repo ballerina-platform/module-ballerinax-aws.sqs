@@ -30,6 +30,10 @@ import ballerinax/aws.auth;
 public type ConnectionConfig record {|
     // Shared client settings: proxy, secureSocket, timeout, retryConfig and poolConfig
     *aws:ClientConfig;
+    # Client settings for the STS and SSO calls of the credential provider (assume-role, web identity and IAM Identity
+    # Center), used as given instead of the settings above. When it is not set, those calls use the settings above.
+    # It is ignored for credentials that make no such calls
+    aws:ClientConfig credentialProviderConfig?;
     auth:AuthConfig auth;
     aws:Region|string region;
     aws:EndpointConfig endpoint?;

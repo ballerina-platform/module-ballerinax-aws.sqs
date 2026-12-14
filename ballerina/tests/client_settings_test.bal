@@ -106,6 +106,27 @@ function testMissingCertFileFailsAtInit() {
 }
 
 @test:Config {groups: ["client-settings"]}
+function testCredentialProviderConfigAcceptedAtInit() {
+    Client|Error result = new ({
+        region: aws:US_EAST_1,
+        auth: {accessKeyId: "AKIATEST", secretAccessKey: "secret"},
+        proxy: {host: "proxy.internal", port: 3128},
+        credentialProviderConfig: {timeout: 5, retryConfig: {count: 1}}
+    });
+    test:assertTrue(result !is Error, "a valid credentialProviderConfig must be accepted at init");
+}
+
+@test:Config {groups: ["client-settings"]}
+function testInvalidCredentialProviderConfigFailsAtInit() {
+    Client|Error result = new ({
+        region: aws:US_EAST_1,
+        auth: {accessKeyId: "AKIATEST", secretAccessKey: "secret"},
+        credentialProviderConfig: {timeout: 0}
+    });
+    test:assertTrue(result is Error, "an invalid credentialProviderConfig must fail at init");
+}
+
+@test:Config {groups: ["client-settings"]}
 function testNonPositiveTimeoutFailsAtInit() {
     Client|Error result = new ({
         region: aws:US_EAST_1,

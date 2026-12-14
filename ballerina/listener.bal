@@ -26,6 +26,7 @@ public isolated class Listener {
     # + return - An `Error` if the initialization failed, nil otherwise
     public isolated function init(ConnectionConfig connectionConfig, PollingConfig pollingConfig = {}) returns Error? {
         aws:logInsecureClientConfig(connectionConfig?.secureSocket, "aws.sqs");
+        aws:logInsecureClientConfig(connectionConfig?.credentialProviderConfig?.secureSocket, "aws.sqs");
         return self.initListener(connectionConfig, pollingConfig);
     }
 
