@@ -25,9 +25,13 @@ public isolated class Listener {
     # + pollingConfig - Default polling behavior for all services (can be overridden per service)
     # + return - An `Error` if the initialization failed, nil otherwise
     public isolated function init(ConnectionConfig connectionConfig, PollingConfig pollingConfig = {}) returns Error? {
-        aws:logInsecureClientConfig(connectionConfig?.secureSocket, "aws.sqs");
-        aws:logInsecureClientConfig(connectionConfig?.credentialProviderConfig?.secureSocket, "aws.sqs");
-        return self.initListener(connectionConfig, pollingConfig);
+        Error? result = self.initListener(connectionConfig, pollingConfig);
+        if result is () {
+            // Logged only for a listener that was created, once per listener
+            aws:logInsecureClientConfig(connectionConfig?.secureSocket, "aws.sqs");
+            aws:logInsecureClientConfig(connectionConfig?.credentialProviderConfig?.secureSocket, "aws.sqs");
+        }
+        return result;
     }
 
     isolated function initListener(ConnectionConfig connectionConfig, PollingConfig pollingConfig) returns Error? = @java:Method {
