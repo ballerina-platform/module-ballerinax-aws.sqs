@@ -348,7 +348,7 @@ dependencies = [
 [[package]]
 org = "ballerinax"
 name = "aws"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
 	{org = "ballerina", name = "crypto"},
 	{org = "ballerina", name = "io"},
