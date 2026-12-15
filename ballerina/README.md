@@ -167,7 +167,7 @@ sqs:Client sqsClient = check new ({
 
 ### Network and TLS settings
 
-`ConnectionConfig` also accepts the shared client settings of the [`ballerinax/aws`](https://central.ballerina.io/ballerinax/aws/latest) package (`aws:ClientConfig`), all optional. They apply to the SQS client and, when `auth` is an `auth:AssumeRoleConfig`, `auth:WebIdentityConfig` or `auth:SsoAuthConfig`, to the STS/SSO calls made by the credential provider. With `auth:DEFAULT_CREDENTIALS`, the SDK's default credential chain makes its own calls without these settings:
+`ConnectionConfig` also accepts the shared client settings of the [`ballerinax/aws`](https://central.ballerina.io/ballerinax/aws/latest) package (`aws:ClientConfig`), all optional. They apply to the SQS client and, when `auth` is an `auth:AssumeRoleConfig`, `auth:WebIdentityConfig` or `auth:SsoAuthConfig` and `credentialProviderConfig` is not set, to the STS/SSO calls made by the credential provider. With `auth:DEFAULT_CREDENTIALS`, the SDK's default credential chain makes its own calls without these settings:
 
 | Field | Type | Description |
 |---|---|---|
@@ -176,7 +176,7 @@ sqs:Client sqsClient = check new ({
 | `timeout` | `decimal` | Connection and read timeout in seconds |
 | `retryConfig` | `aws:RetryConfig` | Retry `count`, `interval`, `maxWaitInterval` and `statusCodes` |
 | `poolConfig` | `aws:PoolConfig` | HTTP connection pool limits |
-| `credentialProviderConfig` | `aws:ClientConfig` | Settings for the STS/SSO calls of the credential provider only (assume-role, web identity and IAM Identity Center). When set, they are used as given instead of the fields above, with no field-by-field merge: a field left out gets the AWS SDK default, and `{}` means no proxy, TLS or other overrides. When not set, those calls use the fields above. Use it when the credential calls need another route, CA or timeout than SQS, for example STS through a VPC endpoint while SQS goes through a proxy. It is validated at initialization and ignored for credentials that make no STS/SSO calls |
+| `credentialProviderConfig` | `aws:ClientConfig` | Settings for the STS/SSO calls of the credential provider only (assume-role, web identity and IAM Identity Center). When set, they are used as given instead of the fields above, with no field-by-field merge: a field left out gets the AWS SDK default, and `{}` means no proxy, TLS or other overrides. When not set, those calls use the fields above. Use it when the credential calls need another route, CA or timeout than SQS, for example STS through a VPC endpoint while SQS goes through a proxy. It is validated at initialization and used only for the assume-role, web identity and IAM Identity Center credentials set in `auth` |
 
 ```ballerina
 sqs:Client sqsClient = check new ({
@@ -188,7 +188,7 @@ sqs:Client sqsClient = check new ({
 });
 ```
 
-Invalid values (for example an out-of-range proxy port, an unreadable certificate file or a negative timeout) are returned as an `sqs:Error` at initialization. Setting `secureSocket.enable` to `false` disables certificate checks and logs a warning. See the [`ballerinax/aws` specification](https://github.com/ballerina-platform/module-ballerinax-aws/blob/master/docs/spec/spec.md) for the full details of each setting.
+Invalid values (for example an out-of-range proxy port, an unreadable certificate file or a negative timeout) are returned as an `sqs:Error` at initialization. Setting `secureSocket.enable` to `false` turns off all certificate checks, and setting `secureSocket.verifyHostName` to `false` skips only the host name check. Either logs a warning under the `ballerinax/aws.sqs` module after the client or listener is created; use them only for local development and testing. The same setting in `credentialProviderConfig.secureSocket` logs its own warning, whatever the `auth`. See the [`ballerinax/aws` specification](https://github.com/ballerina-platform/module-ballerinax-aws/blob/master/docs/spec/spec.md) for the full details of each setting.
 
 > **Note:** The `timeout` bounds the read of every response, and a long-polling receive holds the connection open for the whole wait time. When `timeout` is set, it must be greater than the wait time, counting the `timeout` in whole milliseconds as the HTTP client applies it (for example, `5.0001` takes effect as 5 seconds): `waitTimeSeconds` (up to 20 seconds) of the `receiveMessage` calls of the client, and `waitTime` of the polling configuration of the `sqs:Listener`. The listener returns an `sqs:Error` at initialization (or when a service with its own polling configuration is attached) if the `timeout` is not greater than its `waitTime`. A `receiveMessage` call whose `waitTimeSeconds` is not less than the `timeout` returns an `sqs:Error` before the request is sent. When `waitTimeSeconds` is omitted, the queue's `ReceiveMessageWaitTimeSeconds` attribute (up to 20 seconds) applies instead, so the `timeout` must be greater than that too; this case cannot be checked before the call. Leave `timeout` unset to use the SDK default.
 
