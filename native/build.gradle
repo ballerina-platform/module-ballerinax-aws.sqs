@@ -27,7 +27,17 @@ dependencies {
     implementation group: 'org.ballerinalang', name: 'ballerina-runtime', version: "${ballerinaLangVersion}"
     implementation group: 'software.amazon.awssdk', name: 'sqs', version: "${awsJavaSdkVersion}"
     implementation group: 'io.ballerina.lib', name: 'aws-native', version: "${stdlibAwsVersion}"
-    
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.3'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.3'
+}
+
+test {
+    useJUnitPlatform()
+    testLogging {
+        events 'failed', 'passed', 'skipped'
+        exceptionFormat 'full'
+    }
 }
 
 tasks.withType(JavaCompile) {    

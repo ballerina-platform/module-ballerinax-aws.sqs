@@ -16,9 +16,12 @@
 
 package io.ballerina.lib.aws.sqs.listener;
 
+import java.time.Duration;
 import java.util.Objects;
 
+import io.ballerina.lib.aws.ClientSettings;
 import io.ballerina.lib.aws.sqs.CommonUtils;
+import io.ballerina.lib.aws.sqs.auth.ConnectionConfig;
 import io.ballerina.lib.aws.sqs.client.NativeClientAdaptor;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.values.BError;
@@ -43,6 +46,7 @@ public final class Listener {
     static final String NATIVE_STOPPED = "native.stopped";
     static final String NATIVE_SERVICE = "native.service";
     static final String NATIVE_RECEIVER = "native.receiver";
+    static final String NATIVE_CLIENT_TIMEOUT = "native.client.timeout";
 
     private Listener() {
     }
@@ -59,8 +63,15 @@ public final class Listener {
             // parse and validate polling configuration before creating the client
             PollingConfig pollingCfg = new PollingConfig(pollingConfig);
 
-            // create the native SQS client
-            SqsClient nativeSqsClient = NativeClientAdaptor.createSqsClient(connectionConfig);
+            // validate the shared client settings, and that the timeout leaves room for long polling
+            ClientSettings settings = ClientSettings.from(connectionConfig);
+            Duration timeout = NativeClientAdaptor.getTimeout(connectionConfig);
+            pollingCfg.validateTimeout(timeout);
+            bListener.addNativeData(NATIVE_CLIENT_TIMEOUT, timeout);
+
+            // create the native SQS client with the already validated settings
+            SqsClient nativeSqsClient = NativeClientAdaptor.createSqsClient(new ConnectionConfig(connectionConfig,
+                    settings));
             // set the native client as native data in the listener object
             bListener.addNativeData(NativeClientAdaptor.NATIVE_SQS_CLIENT, nativeSqsClient);
 
@@ -114,6 +125,10 @@ public final class Listener {
 
             PollingConfig pollingConfig = (PollingConfig) bListener.getNativeData(NATIVE_POLLING_CONFIG);
             PollingConfig effectiveConfig = cfg.pollingConfig() != null ? cfg.pollingConfig() : pollingConfig;
+            if (cfg.pollingConfig() != null) {
+                // the listener-level config was validated at init; a service override has to be as well
+                effectiveConfig.validateTimeout((Duration) bListener.getNativeData(NATIVE_CLIENT_TIMEOUT));
+            }
 
             MessageDispatcher dispatcher = new MessageDispatcher(env, nativeService);
             MessageReceiver receiver = new MessageReceiver(
