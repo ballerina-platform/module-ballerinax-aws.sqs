@@ -17,6 +17,7 @@
 package io.ballerina.lib.aws.sqs.listener;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -26,6 +27,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.ballerina.lib.aws.sqs.CommonUtils;
+import io.ballerina.lib.aws.sqs.observability.SqsEventObserver;
+import io.ballerina.lib.aws.sqs.observability.SqsTracingUtil;
 import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BObject;
 import software.amazon.awssdk.services.sqs.SqsClient;
@@ -47,7 +50,11 @@ public class MessageReceiver {
     private final long pollingInterval;
     private final BObject bListener;
     private final String queueUrl;
+    private final String queueName;
     private final boolean autoDelete;
+    private final int visibilityTimeout;
+    // Message attributes asked for only to read the trace context; they are not handed to the service
+    private final List<String> traceAttributes;
 
     private volatile ScheduledFuture<?> pollingTaskFuture;
     private Runnable stopListener;
@@ -56,32 +63,50 @@ public class MessageReceiver {
             MessageDispatcher messageDispatcher, BObject bListener, boolean autoDelete) {
         this.sqsClient = sqsClient;
         this.queueUrl = queueUrl;
+        this.queueName = SqsEventObserver.queueNameOf(queueUrl);
         this.pollingInterval = pollingConfig.pollIntervalInMillis();
         this.bListener = bListener;
         this.messageDispatcher = messageDispatcher;
         this.autoDelete = autoDelete;
+        this.visibilityTimeout = pollingConfig.visibilityTimeout();
 
-        this.receiveRequest = ReceiveMessageRequest.builder()
+        ReceiveMessageRequest request = ReceiveMessageRequest.builder()
                 .queueUrl(queueUrl)
                 .maxNumberOfMessages(1)
                 .waitTimeSeconds(pollingConfig.waitTime())
                 .visibilityTimeout(pollingConfig.visibilityTimeout())
                 .build();
+        this.receiveRequest = SqsTracingUtil.withTraceAttributeNames(request);
+        this.traceAttributes = this.receiveRequest == request ? List.of()
+                : SqsTracingUtil.addedTraceAttributes(request.messageAttributeNames());
     }
 
     private void poll() {
+        SqsEventObserver observer = SqsEventObserver.of(bListener);
         try {
             if (closed.get() || pollingCancelled.get())
                 return;
 
-            ReceiveMessageResponse response = sqsClient.receiveMessage(receiveRequest);
+            long pollStart = System.nanoTime();
+            ReceiveMessageResponse response;
+            try {
+                response = sqsClient.receiveMessage(receiveRequest);
+            } catch (Exception e) {
+                if (!closed.get()) {
+                    observer.polled(queueName, pollStart, e);
+                }
+                throw e;
+            }
+            observer.polled(queueName, pollStart, null);
             if (!response.hasMessages())
                 return;
 
             for (Message message : response.messages()) {
+                observer.received(queueName, message, visibilityTimeout, Map.of());
                 Semaphore semaphore = new Semaphore(0);
                 OnMsgCallback callback = new OnMsgCallback(semaphore);
-                messageDispatcher.dispatch(List.of(message), bListener, queueUrl, autoDelete, callback);
+                messageDispatcher.dispatch(message, SqsTracingUtil.withoutAddedAttributes(message, traceAttributes),
+                        bListener, queueUrl, autoDelete, callback);
                 try {
                     semaphore.acquire();
                 } catch (InterruptedException e) {

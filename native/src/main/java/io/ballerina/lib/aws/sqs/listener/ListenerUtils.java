@@ -16,6 +16,7 @@
 
 package io.ballerina.lib.aws.sqs.listener;
 
+import io.ballerina.lib.aws.sqs.observability.SqsEventObserver;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.creators.ValueCreator;
 import io.ballerina.runtime.api.values.BObject;
@@ -56,6 +57,8 @@ public final class ListenerUtils {
         // add the queue URL and the raw message
         caller.addNativeData(NATIVE_QUEUE_URL, queueUrl);
         caller.addNativeData(NATIVE_ACK_MESSAGES, ackMessage);
+        // a delete through the caller settles a message of the listener
+        SqsEventObserver.of(bListener).shareWith(caller);
         return caller;
     }
 }

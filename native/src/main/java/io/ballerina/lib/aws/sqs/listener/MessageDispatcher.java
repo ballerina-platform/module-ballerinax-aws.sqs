@@ -16,10 +16,16 @@
 
 package io.ballerina.lib.aws.sqs.listener;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 
 import io.ballerina.lib.aws.sqs.CommonUtils;
+import io.ballerina.lib.aws.sqs.client.NativeClientAdaptor;
 import io.ballerina.lib.aws.sqs.mappers.ReceiveMessageMapper;
+import io.ballerina.lib.aws.sqs.observability.SqsEventObserver;
+import io.ballerina.lib.aws.sqs.observability.SqsObservabilityConstants;
+import io.ballerina.lib.aws.sqs.observability.SqsTracingUtil;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.Runtime;
 import io.ballerina.runtime.api.concurrent.StrandMetadata;
@@ -32,9 +38,11 @@ import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.ObservabilityConstants;
+import io.ballerina.runtime.observability.ObserverContext;
+import io.ballerina.runtime.observability.tracer.BSpan;
+import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.Message;
-
-import java.util.List;
 
 /**
  * Handles the dispatching of received SQS messages to Ballerina services.
@@ -61,71 +69,122 @@ public final class MessageDispatcher {
     }
 
     /**
-     * Dispatches received message to the appropriate service method.
-     * Creates a virtual thread for async processing.
+     * Dispatches a received message to the appropriate service method.
+     * Each message is dispatched from a new virtual thread, so that every handler run starts from a fresh strand
+     * and continues the trace of the message it gets.
      *
-     * @param message    The received SQS message
-     * @param bListener  The listener instance
-     * @param queueUrl   The source queue URL
-     * @param autoDelete Whether to auto-delete messages
+     * @param msg            The received SQS message
+     * @param forApplication The message as the service gets it, without the attributes read only for tracing
+     * @param bListener      The listener instance
+     * @param queueUrl       The source queue URL
+     * @param autoDelete     Whether to auto-delete messages
      */
-    public void dispatch(List<Message> message, BObject bListener, String queueUrl, boolean autoDelete,
-            OnMsgCallback callback) {
+    public void dispatch(Message msg, Message forApplication, BObject bListener, String queueUrl,
+            boolean autoDelete, OnMsgCallback callback) {
         Thread.startVirtualThread(() -> {
+            SqsEventObserver observer = SqsEventObserver.of(bListener);
+            String queueName = SqsEventObserver.queueNameOf(queueUrl);
+            boolean delivered = false;
             try {
-                if (!message.isEmpty()) {
-                    Message msg = message.get(0);
-                    try {
-                        // convert to Ballerina record (single message)
-                        BMap<BString, Object> bMsg = ReceiveMessageMapper.getNativeMessage(msg);
+                try {
+                    // convert to Ballerina record (single message)
+                    BMap<BString, Object> bMsg = ReceiveMessageMapper.getNativeMessage(forApplication);
 
-                        // build args of length 1 or 2
-                        Object[] args = getOnMessageParams(bMsg, bListener, queueUrl, msg);
+                    ObserverContext handlerContext = SqsTracingUtil.createHandlerContext(observer, queueName, msg,
+                            SqsObservabilityConstants.HANDLER_ON_MESSAGE);
+                    // build args of length 1 or 2
+                    Object[] args = getOnMessageParams(bMsg, bListener, queueUrl, msg, handlerContext);
 
-                        // invoke onMessage
-                        StrandMetadata meta = new StrandMetadata(
-                                nativeService.isOnMessageMethodIsolated(), null);
-                        if (args.length > 2 || args.length < 1) {
-                            throw CommonUtils.createError(
-                                    "Invalid number of parameters for onMessage method. Expected 1 or 2, got "
-                                            + args.length);
-                        }
-                        Object result = ballerinaRuntime.callMethod(
-                                nativeService.getConsumerService(),
-                                ON_MESSAGE_METHOD,
-                                meta,
-                                args);
-
-                        if (autoDelete) {
-                            BObject caller = ListenerUtils.createCaller(environment, bListener, queueUrl,
-                                    new AckMessage(msg.messageId(), msg.receiptHandle()));
-                            Object err = Caller.delete(caller);
-                            if (err instanceof BError) {
-                                // invoke onError for framework error
-                                invokeOnError((BError) err, bListener);
-                                callback.notifyFailure((BError) err);
-                                return;
-                            }
-                        }
-                        callback.notifySuccess(result);
-                        // only framework errors
-                    } catch (BError frameworkError) {
-                        invokeOnError(frameworkError, bListener);
-                        callback.notifyFailure(frameworkError);
-                    } catch (Throwable unknownErr) {
-                        BError err = CommonUtils.createError("Unhandled internal error", unknownErr);
-                        invokeOnError(err, bListener);
-                        callback.notifyFailure(err);
+                    // invoke onMessage
+                    StrandMetadata meta = new StrandMetadata(
+                            nativeService.isOnMessageMethodIsolated(), properties(handlerContext));
+                    if (args.length > 2 || args.length < 1) {
+                        throw CommonUtils.createError(
+                                "Invalid number of parameters for onMessage method. Expected 1 or 2, got "
+                                        + args.length);
                     }
-                } else {
-                    callback.notifySuccess(null);
+                    delivered = true;
+                    Object result = ballerinaRuntime.callMethod(
+                            nativeService.getConsumerService(),
+                            ON_MESSAGE_METHOD,
+                            meta,
+                            args);
+
+                    if (autoDelete) {
+                        BError err = autoDelete(bListener, queueUrl, queueName, msg, observer, handlerContext);
+                        if (err != null) {
+                            // invoke onError for framework error
+                            invokeOnError(err, bListener);
+                            callback.notifyFailure(err);
+                            return;
+                        }
+                    }
+                    callback.notifySuccess(result);
+                    // only framework errors
+                } catch (BError frameworkError) {
+                    skippedUnlessDelivered(observer, queueName, delivered);
+                    invokeOnError(frameworkError, bListener);
+                    callback.notifyFailure(frameworkError);
+                } catch (Throwable unknownErr) {
+                    skippedUnlessDelivered(observer, queueName, delivered);
+                    BError err = CommonUtils.createError("Unhandled internal error", unknownErr);
+                    invokeOnError(err, bListener);
+                    callback.notifyFailure(err);
                 }
             } catch (Exception e) {
-                String msg = "Dispatch error: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
-                BError err = CommonUtils.createError(msg, e);
+                String errMsg = "Dispatch error: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
+                BError err = CommonUtils.createError(errMsg, e);
                 callback.notifyFailure(err);
             }
         });
+    }
+
+    // A message the service never got stays in the queue, and SQS delivers it again once it is visible
+    private static void skippedUnlessDelivered(SqsEventObserver observer, String queueName, boolean delivered) {
+        if (!delivered) {
+            observer.skipped(queueName, SqsObservabilityConstants.REASON_VALIDATION_FAILED);
+        }
+    }
+
+    /**
+     * Deletes a message the service has handled, when autoDelete is enabled. The runtime does not see this call, so
+     * it is traced and timed here.
+     *
+     * @return the error of a failed delete, or {@code null}
+     */
+    private BError autoDelete(BObject bListener, String queueUrl, String queueName, Message msg,
+            SqsEventObserver observer, ObserverContext handlerContext) {
+        BSpan span = SqsTracingUtil.startAutoDeleteSpan(handlerContext, observer, queueName, msg);
+        long startNanos = System.nanoTime();
+        Throwable failure = null;
+        try {
+            SqsClient client = (SqsClient) bListener.getNativeData(NativeClientAdaptor.NATIVE_SQS_CLIENT);
+            Caller.deleteMessage(client, queueUrl, msg.receiptHandle());
+            observer.linkState(true);
+            return null;
+        } catch (BError e) {
+            failure = e;
+            return e;
+        } catch (Throwable e) {
+            failure = e;
+            observer.failed(e);
+            String errMsg = "Failed to acknowledge message(s): "
+                    + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
+            return CommonUtils.createError(errMsg, e);
+        } finally {
+            observer.autoSettled(queueName, msg.receiptHandle(), startNanos, failure);
+            SqsTracingUtil.finishAutoDeleteSpan(span, failure);
+        }
+    }
+
+    // The observer context goes to the runtime through the strand properties; it starts the handler span from it
+    private static Map<String, Object> properties(ObserverContext handlerContext) {
+        if (handlerContext == null) {
+            return null;
+        }
+        Map<String, Object> properties = new HashMap<>();
+        properties.put(ObservabilityConstants.KEY_OBSERVER_CONTEXT, handlerContext);
+        return properties;
     }
 
     /**
@@ -137,8 +196,11 @@ public final class MessageDispatcher {
     public void invokeOnError(BError error, BObject bListener) {
         if (nativeService.getOnErrorMethod() != null) {
             try {
+                ObserverContext handlerContext = SqsTracingUtil.createHandlerContext(SqsEventObserver.of(bListener),
+                        SqsEventObserver.queueNameOf(nativeService.getServiceConfig().queueUrl()), null,
+                        SqsObservabilityConstants.HANDLER_ON_ERROR);
                 StrandMetadata meta = new StrandMetadata(
-                        nativeService.getOnErrorMethod().isIsolated(), null);
+                        nativeService.getOnErrorMethod().isIsolated(), properties(handlerContext));
                 ballerinaRuntime.callMethod(
                         nativeService.getConsumerService(),
                         ON_ERROR_METHOD,
@@ -160,7 +222,8 @@ public final class MessageDispatcher {
     private Object[] getOnMessageParams(BMap<BString, Object> bMsg,
             BObject bListener,
             String queueUrl,
-            Message msg) {
+            Message msg,
+            ObserverContext handlerContext) {
         RemoteMethodType onMsg = nativeService.getOnMessageMethod();
         Parameter[] params = onMsg.getParameters();
         Object[] args = new Object[params.length];
@@ -170,8 +233,10 @@ public final class MessageDispatcher {
             if (paramType.getTag() == TypeTags.RECORD_TYPE_TAG) {
                 args[i] = bMsg;
             } else if (paramType.getTag() == TypeTags.OBJECT_TYPE_TAG) {
-                args[i] = ListenerUtils.createCaller(environment, bListener, queueUrl,
+                BObject caller = ListenerUtils.createCaller(environment, bListener, queueUrl,
                         new AckMessage(msg.messageId(), msg.receiptHandle()));
+                SqsTracingUtil.rememberHandler(handlerContext, caller);
+                args[i] = caller;
             } else {
                 throw new RuntimeException(
                         "onMessage method parameters must be of type sqs:Message or Caller object");

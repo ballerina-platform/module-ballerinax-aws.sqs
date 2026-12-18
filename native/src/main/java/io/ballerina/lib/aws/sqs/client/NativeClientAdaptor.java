@@ -39,12 +39,16 @@ import io.ballerina.lib.aws.sqs.mappers.SendMessageBatchMapper;
 import io.ballerina.lib.aws.sqs.mappers.SendMessageMapper;
 import io.ballerina.lib.aws.sqs.mappers.SetQueueAttributesMapper;
 import io.ballerina.lib.aws.sqs.mappers.StartMessageMoveTaskMapper;
+import io.ballerina.lib.aws.sqs.observability.SqsEventObserver;
+import io.ballerina.lib.aws.sqs.observability.SqsObservabilityConstants;
+import io.ballerina.lib.aws.sqs.observability.SqsTracingUtil;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.utils.StringUtils;
 import io.ballerina.runtime.api.values.BArray;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BObject;
 import io.ballerina.runtime.api.values.BString;
+import io.ballerina.runtime.observability.ObserverContext;
 
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsClientBuilder;
@@ -53,8 +57,11 @@ import software.amazon.awssdk.services.sqs.model.CancelMessageMoveTaskResponse;
 import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest;
 import software.amazon.awssdk.services.sqs.model.CreateQueueRequest;
 import software.amazon.awssdk.services.sqs.model.CreateQueueResponse;
+import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequest;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchResponse;
+import software.amazon.awssdk.services.sqs.model.DeleteMessageBatchResultEntry;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteQueueRequest;
 import software.amazon.awssdk.services.sqs.model.GetQueueAttributesRequest;
@@ -65,11 +72,15 @@ import software.amazon.awssdk.services.sqs.model.ListQueueTagsRequest;
 import software.amazon.awssdk.services.sqs.model.ListQueueTagsResponse;
 import software.amazon.awssdk.services.sqs.model.ListQueuesRequest;
 import software.amazon.awssdk.services.sqs.model.ListQueuesResponse;
+import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.PurgeQueueRequest;
+import software.amazon.awssdk.services.sqs.model.ReceiptHandleIsInvalidException;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
 import software.amazon.awssdk.services.sqs.model.SetQueueAttributesRequest;
@@ -134,6 +145,8 @@ public class NativeClientAdaptor {
             connectionConfig = new ConnectionConfig(bConnectionConfig);
             SqsClient nativeClient = buildSqsClient(connectionConfig);
             bClient.addNativeData(NATIVE_SQS_CLIENT, nativeClient);
+            SqsEventObserver.attach(bClient, SqsObservabilityConstants.TYPE_CLIENT, connectionConfig.region(),
+                    connectionConfig.endpointConfig());
         } catch (Exception e) {
             releaseProvider(connectionConfig, e);
             String errorMsg = String.format("Error occurred while initializing the SQS client: %s",
@@ -146,14 +159,26 @@ public class NativeClientAdaptor {
     public static Object sendMessage(Environment env, BObject bClient, BString queueUrl, BString messageBody,
             BMap<BString, Object> bConfig) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        String destination = SqsEventObserver.queueNameOf(queueUrl.getValue());
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        ObserverContext observerContext = SqsTracingUtil.startCall(env, observer, destination);
 
         return env.yieldAndRun(() -> {
+            SendMessageRequest request = null;
             try {
-                SendMessageRequest request = SendMessageMapper.getNativeSendMessageRequest(queueUrl, messageBody,
-                        bConfig);
+                request = SendMessageMapper.getNativeSendMessageRequest(queueUrl, messageBody, bConfig);
+                request = SqsTracingUtil.injectTraceContext(observerContext, request);
+                SqsTracingUtil.tracePublish(observerContext, List.of(messageBody.getValue()),
+                        request.messageGroupId());
                 SendMessageResponse response = sqsClient.sendMessage(request);
+                SqsTracingUtil.tracePublished(observerContext, response.messageId(), response.sequenceNumber());
+                observer.published(destination, 1, true,
+                        observer.isEnabled() ? SqsEventObserver.sizeOf(request.messageBody()) : 0);
+                observer.linkState(true);
                 return SendMessageMapper.getNativeSendMessageResponse(response);
             } catch (Exception e) {
+                observer.published(destination, request == null ? 0 : 1, false, 0);
+                observer.failed(e);
                 String msg = "Failed to send message: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -163,13 +188,32 @@ public class NativeClientAdaptor {
     public static Object receiveMessage(Environment env, BObject bClient, BString queueUrl,
             BMap<BString, Object> bConfig) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        String destination = SqsEventObserver.queueNameOf(queueUrl.getValue());
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        ObserverContext observerContext = SqsTracingUtil.startCall(env, observer, destination);
 
         return env.yieldAndRun(() -> {
             try {
                 ReceiveMessageRequest request = ReceiveMessageMapper.getNativeReceiveMessageRequest(queueUrl, bConfig);
-                ReceiveMessageResponse response = sqsClient.receiveMessage(request);
+                ReceiveMessageRequest tracedRequest = SqsTracingUtil.withTraceAttributeNames(request);
+                List<String> addedAttributes = tracedRequest == request ? List.of()
+                        : SqsTracingUtil.addedTraceAttributes(request.messageAttributeNames());
+                ReceiveMessageResponse response = sqsClient.receiveMessage(tracedRequest);
+                observer.linkState(true);
+                List<Message> messages = response.messages();
+                SqsTracingUtil.traceReceive(observerContext, messages);
+                Map<String, String> receiveContext = SqsTracingUtil.traceContextOfCall(observerContext);
+                List<Message> forApplication = new ArrayList<>(messages.size());
+                for (Message message : messages) {
+                    observer.received(destination, message, request.visibilityTimeout(), receiveContext);
+                    forApplication.add(SqsTracingUtil.withoutAddedAttributes(message, addedAttributes));
+                }
+                if (!addedAttributes.isEmpty()) {
+                    response = response.toBuilder().messages(forApplication).build();
+                }
                 return ReceiveMessageMapper.getNativeReceiveMessageResponse(response);
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to receive message: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -179,6 +223,10 @@ public class NativeClientAdaptor {
 
     public static Object deleteMessage(Environment env, BObject bClient, BString queueUrl, BString receiptHandle) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        String destination = SqsEventObserver.queueNameOf(queueUrl.getValue());
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        ObserverContext observerContext = SqsTracingUtil.startCall(env, observer, destination);
+        SqsTracingUtil.traceSettlement(observerContext, observer, receiptHandle.getValue());
 
         return env.yieldAndRun(() -> {
             try {
@@ -187,8 +235,16 @@ public class NativeClientAdaptor {
                         .receiptHandle(receiptHandle.getValue())
                         .build();
                 sqsClient.deleteMessage(request);
+                SqsTracingUtil.traceSettled(observerContext, SqsObservabilityConstants.OUTCOME_ACCEPTED, null);
+                observer.settled(destination, receiptHandle.getValue(), SqsObservabilityConstants.OUTCOME_ACCEPTED,
+                        null);
+                observer.linkState(true);
                 return null;
             } catch (Exception e) {
+                SqsTracingUtil.traceSettled(observerContext, SqsObservabilityConstants.OUTCOME_ACCEPTED, e);
+                observer.settled(destination, receiptHandle.getValue(), SqsObservabilityConstants.OUTCOME_ACCEPTED,
+                        e);
+                observer.failed(e);
                 String msg = "Failed to delete message: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -197,14 +253,35 @@ public class NativeClientAdaptor {
 
     public static Object sendMessageBatch(Environment env, BObject bClient, BString queueurl, BArray bEntries) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        String destination = SqsEventObserver.queueNameOf(queueurl.getValue());
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        ObserverContext observerContext = SqsTracingUtil.startCall(env, observer, destination);
 
         return env.yieldAndRun(() -> {
+            SendMessageBatchRequest request = null;
             try {
-                SendMessageBatchRequest request = SendMessageBatchMapper.getNativeSendMessageBatchRequest(queueurl,
-                        bEntries);
+                request = SendMessageBatchMapper.getNativeSendMessageBatchRequest(queueurl, bEntries);
+                request = SqsTracingUtil.injectTraceContext(observerContext, request);
+                SqsTracingUtil.tracePublish(observerContext,
+                        request.entries().stream().map(SendMessageBatchRequestEntry::messageBody).toList(), null);
                 SendMessageBatchResponse response = sqsClient.sendMessageBatch(request);
+                long bytes = 0;
+                if (observer.isEnabled()) {
+                    Map<String, String> bodies = new HashMap<>();
+                    for (SendMessageBatchRequestEntry entry : request.entries()) {
+                        bodies.put(entry.id(), entry.messageBody());
+                    }
+                    for (SendMessageBatchResultEntry entry : response.successful()) {
+                        bytes += SqsEventObserver.sizeOf(bodies.get(entry.id()));
+                    }
+                }
+                observer.published(destination, response.successful().size(), true, bytes);
+                observer.published(destination, response.failed().size(), false, 0);
+                observer.linkState(true);
                 return SendMessageBatchMapper.getNativeSendMessageBatchResponse(response);
             } catch (Exception e) {
+                observer.published(destination, request == null ? 0 : request.entries().size(), false, 0);
+                observer.failed(e);
                 String msg = "Failed to send batch message: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -214,14 +291,43 @@ public class NativeClientAdaptor {
 
     public static Object deleteMessageBatch(Environment env, BObject bClient, BString queueUrl, BArray bEntries) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        String destination = SqsEventObserver.queueNameOf(queueUrl.getValue());
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        ObserverContext observerContext = SqsTracingUtil.startCall(env, observer, destination);
 
         return env.yieldAndRun(() -> {
+            DeleteMessageBatchRequest request = null;
             try {
-                DeleteMessageBatchRequest request = DeleteMessageBatchMapper
-                        .getNativeDeleteMessageBatchRequest(queueUrl, bEntries);
+                request = DeleteMessageBatchMapper.getNativeDeleteMessageBatchRequest(queueUrl, bEntries);
+                Map<String, String> receiptHandles = new HashMap<>();
+                if (observer.isEnabled()) {
+                    for (DeleteMessageBatchRequestEntry entry : request.entries()) {
+                        receiptHandles.put(entry.id(), entry.receiptHandle());
+                    }
+                    SqsTracingUtil.traceBatchSettlement(observerContext, observer,
+                            List.copyOf(receiptHandles.values()));
+                }
                 DeleteMessageBatchResponse response = sqsClient.deleteMessageBatch(request);
+                SqsTracingUtil.traceBatchSettled(observerContext, response.successful().size(),
+                        request.entries().size(), null);
+                for (DeleteMessageBatchResultEntry entry : response.successful()) {
+                    observer.settled(destination, receiptHandles.get(entry.id()),
+                            SqsObservabilityConstants.OUTCOME_ACCEPTED, null);
+                }
+                for (BatchResultErrorEntry entry : response.failed()) {
+                    observer.settled(destination, receiptHandles.get(entry.id()),
+                            SqsObservabilityConstants.OUTCOME_ACCEPTED, batchEntryError(entry));
+                }
+                observer.linkState(true);
                 return DeleteMessageBatchMapper.getNativeDeleteMessageBatchResponse(response);
             } catch (Exception e) {
+                if (request != null) {
+                    for (DeleteMessageBatchRequestEntry entry : request.entries()) {
+                        observer.settled(destination, entry.receiptHandle(),
+                                SqsObservabilityConstants.OUTCOME_ACCEPTED, e);
+                    }
+                }
+                observer.failed(e);
                 String msg = "Failed to delete batch message: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -229,16 +335,29 @@ public class NativeClientAdaptor {
         });
     }
 
+    // The error of one failed entry of a batch, as the exception SQS raises for the same code on a single call
+    private static Exception batchEntryError(BatchResultErrorEntry entry) {
+        String message = Objects.requireNonNullElse(entry.message(), entry.code());
+        if ("ReceiptHandleIsInvalid".equals(entry.code())) {
+            return ReceiptHandleIsInvalidException.builder().message(message).build();
+        }
+        return new IllegalStateException(message);
+    }
+
     public static Object createQueue(Environment env, BObject bClient, BString queueName,
             BMap<BString, Object> bConfig) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, queueName.getValue());
 
         return env.yieldAndRun(() -> {
             try {
                 CreateQueueRequest request = CreateQueueMapper.getNativeCreateQueueRequest(queueName, bConfig);
                 CreateQueueResponse response = sqsClient.createQueue(request);
+                observer.linkState(true);
                 return StringUtils.fromString(response.queueUrl());
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to create queue: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -248,6 +367,8 @@ public class NativeClientAdaptor {
 
     public static Object deleteQueue(Environment env, BObject bClient, BString queueUrl) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, SqsEventObserver.queueNameOf(queueUrl.getValue()));
 
         return env.yieldAndRun(() -> {
             try {
@@ -255,8 +376,10 @@ public class NativeClientAdaptor {
                         .queueUrl(queueUrl.getValue())
                         .build();
                 sqsClient.deleteQueue(request);
+                observer.linkState(true);
                 return null;
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to delete queue: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -266,13 +389,17 @@ public class NativeClientAdaptor {
     public static Object getQueueUrl(Environment env, BObject bClient, BString queueName,
             BMap<BString, Object> bConfig) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, queueName.getValue());
 
         return env.yieldAndRun(() -> {
             try {
                 GetQueueUrlRequest request = GetQueueUrlMapper.getNativeGetQueueUrlRequest(queueName, bConfig);
                 GetQueueUrlResponse response = sqsClient.getQueueUrl(request);
+                observer.linkState(true);
                 return StringUtils.fromString(response.queueUrl());
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to get queue URL: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -281,13 +408,17 @@ public class NativeClientAdaptor {
 
     public static Object listQueues(Environment env, BObject bClient, BMap<BString, Object> bConfig) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, null);
 
         return env.yieldAndRun(() -> {
             try {
                 ListQueuesRequest request = ListQueuesMapper.getNativeListQueuesRequest(bConfig);
                 ListQueuesResponse response = sqsClient.listQueues(request);
+                observer.linkState(true);
                 return ListQueuesMapper.getNativeListQueuesResponse(response);
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to list queues: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -297,14 +428,18 @@ public class NativeClientAdaptor {
     public static Object getQueueAttributes(Environment env, BObject bClient, BString queueUrl,
             BMap<BString, Object> bConfig) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, SqsEventObserver.queueNameOf(queueUrl.getValue()));
 
         return env.yieldAndRun(() -> {
             try {
                 GetQueueAttributesRequest request = GetQueueAttributesMapper
                         .getNativeGetQueueAttributesRequest(queueUrl, bConfig);
                 GetQueueAttributesResponse response = sqsClient.getQueueAttributes(request);
+                observer.linkState(true);
                 return GetQueueAttributesMapper.getNativeGetQueueAttributesResponse(response);
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to get queue attributes: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -315,14 +450,18 @@ public class NativeClientAdaptor {
     public static Object setQueueAttributes(Environment env, BObject bClient, BString queueUrl,
             BMap<BString, Object> bQueueAttributes) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, SqsEventObserver.queueNameOf(queueUrl.getValue()));
 
         return env.yieldAndRun(() -> {
             try {
                 SetQueueAttributesRequest request = SetQueueAttributesMapper
                         .getNativeSetQueueAttributesRequest(queueUrl, bQueueAttributes);
                 sqsClient.setQueueAttributes(request);
+                observer.linkState(true);
                 return null;
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to set queue attributes: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -334,6 +473,14 @@ public class NativeClientAdaptor {
     public static Object changeMessageVisibility(Environment env, BObject bClient, BString queueUrl,
             BString receiptHandle, long visibilityTimeout) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        String destination = SqsEventObserver.queueNameOf(queueUrl.getValue());
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        ObserverContext observerContext = SqsTracingUtil.startCall(env, observer, destination);
+        // A visibility timeout of zero returns the message to the queue at once: a release
+        boolean release = visibilityTimeout == 0;
+        if (release) {
+            SqsTracingUtil.traceSettlement(observerContext, observer, receiptHandle.getValue());
+        }
 
         return env.yieldAndRun(() -> {
             try {
@@ -343,9 +490,24 @@ public class NativeClientAdaptor {
                         .visibilityTimeout((int) visibilityTimeout)
                         .build();
                 sqsClient.changeMessageVisibility(request);
+                if (release) {
+                    SqsTracingUtil.traceSettled(observerContext, SqsObservabilityConstants.OUTCOME_RELEASED, null);
+                    observer.settled(destination, receiptHandle.getValue(),
+                            SqsObservabilityConstants.OUTCOME_RELEASED, null);
+                } else {
+                    observer.visibilityChanged(receiptHandle.getValue(), visibilityTimeout);
+                }
+                observer.linkState(true);
                 return null;
 
             } catch (Exception e) {
+                // Only a receipt handle that no longer holds the message is counted: SQS delivers it again
+                if (release) {
+                    SqsTracingUtil.traceSettled(observerContext, SqsObservabilityConstants.OUTCOME_RELEASED, e);
+                }
+                observer.settled(destination, receiptHandle.getValue(), SqsObservabilityConstants.OUTCOME_RELEASED,
+                        e);
+                observer.failed(e);
                 String msg = "Failed to change message visibility: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -355,6 +517,8 @@ public class NativeClientAdaptor {
 
     public static Object purgeQueue(Environment env, BObject bClient, BString queueurl) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, SqsEventObserver.queueNameOf(queueurl.getValue()));
 
         return env.yieldAndRun(() -> {
             try {
@@ -362,8 +526,10 @@ public class NativeClientAdaptor {
                         .queueUrl(queueurl.getValue())
                         .build();
                 sqsClient.purgeQueue(request);
+                observer.linkState(true);
                 return null;
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to purge queue: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -373,6 +539,8 @@ public class NativeClientAdaptor {
 
     public static Object tagQueue(Environment env, BObject bClient, BString queueUrl, BMap<BString, Object> bTags) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, SqsEventObserver.queueNameOf(queueUrl.getValue()));
 
         return env.yieldAndRun(() -> {
             try {
@@ -389,8 +557,10 @@ public class NativeClientAdaptor {
                         .tags(tags)
                         .build();
                 sqsClient.tagQueue(request);
+                observer.linkState(true);
                 return null;
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to tag queue: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -399,6 +569,8 @@ public class NativeClientAdaptor {
 
     public static Object untagQueue(Environment env, BObject bClient, BString queueUrl, BArray bTagKeys) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, SqsEventObserver.queueNameOf(queueUrl.getValue()));
 
         return env.yieldAndRun(() -> {
             try {
@@ -414,8 +586,10 @@ public class NativeClientAdaptor {
                         .tagKeys(tagKeys)
                         .build();
                 sqsClient.untagQueue(request);
+                observer.linkState(true);
                 return null;
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to untag queue: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
             }
@@ -424,6 +598,8 @@ public class NativeClientAdaptor {
 
     public static Object listQueueTags(Environment env, BObject bClient, BString queueUrl) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, SqsEventObserver.queueNameOf(queueUrl.getValue()));
 
         return env.yieldAndRun(() -> {
             try {
@@ -431,8 +607,10 @@ public class NativeClientAdaptor {
                         .queueUrl(queueUrl.getValue())
                         .build();
                 ListQueueTagsResponse response = sqsClient.listQueueTags(request);
+                observer.linkState(true);
                 return ListQueueTagsMapper.getNativeListQueueTagsResponse(response);
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to list queue tags: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -443,14 +621,18 @@ public class NativeClientAdaptor {
     public static Object startMessageMoveTask(Environment env, BObject bClient, BString sourceArn,
             BMap<BString, Object> bConfig) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, SqsEventObserver.queueNameOf(sourceArn.getValue()));
 
         return env.yieldAndRun(() -> {
             try {
                 StartMessageMoveTaskRequest request = StartMessageMoveTaskMapper
                         .getNativeStartMessageMoveTaskRequest(sourceArn, bConfig);
                 StartMessageMoveTaskResponse response = sqsClient.startMessageMoveTask(request);
+                observer.linkState(true);
                 return StartMessageMoveTaskMapper.getNativeStartMessageMoveTaskResponse(response);
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to start message move task: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -460,6 +642,8 @@ public class NativeClientAdaptor {
 
     public static Object cancelMessageMoveTask(Environment env, BObject bClient, BString taskHandle) {
         SqsClient sqsClient = (SqsClient) bClient.getNativeData(NATIVE_SQS_CLIENT);
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        SqsTracingUtil.startCall(env, observer, null);
 
         return env.yieldAndRun(() -> {
             try {
@@ -467,8 +651,10 @@ public class NativeClientAdaptor {
                         .taskHandle(taskHandle.getValue())
                         .build();
                 CancelMessageMoveTaskResponse response = sqsClient.cancelMessageMoveTask(request);
+                observer.linkState(true);
                 return CancelMessageMoveTaskMapper.getNativeCancelMessageMoveTaskResponse(response);
             } catch (Exception e) {
+                observer.failed(e);
                 String msg = "Failed to cancel message move task: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
@@ -476,11 +662,13 @@ public class NativeClientAdaptor {
         });
     }
 
-    public static Object close(BObject bClient) {
+    public static Object close(Environment env, BObject bClient) {
         if (!(bClient.getNativeData(NATIVE_CLIENT_CLOSED) instanceof AtomicBoolean closed)
                 || !closed.compareAndSet(false, true)) {
             return null;
         }
+        SqsEventObserver observer = SqsEventObserver.of(bClient);
+        observer.tagRuntimeCall(env, null);
         Object client = bClient.getNativeData(NATIVE_SQS_CLIENT);
         try {
             if (client instanceof SqsClient sqsClient) {
@@ -494,6 +682,8 @@ public class NativeClientAdaptor {
             String errorMsg = String.format("Error occurred while closing the SQS client: %s",
                     Objects.requireNonNullElse(e.getMessage(), "Unknown error"));
             return CommonUtils.createError(errorMsg, e);
+        } finally {
+            observer.closed();
         }
         return null;
     }
