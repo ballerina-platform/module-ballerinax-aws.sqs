@@ -311,10 +311,10 @@ public final class SqsEventObserver {
             Instant start = receivedAt != null ? receivedAt : clock.instant();
             Instant deadline = start.plus(inflight ? Duration.ofSeconds(Math.max(0, visibilitySeconds))
                     : MAX_VISIBILITY);
-            if (inflight && !deadline.isAfter(clock.instant())) {
+            if (inflight && !deadline.isAfter(clock.instant())
+                    && expiredOnArrival(message.receiptHandle(), destination)) {
                 // The visibility timeout lapsed before the receive could be recorded: SQS already makes the message
                 // visible again, so it is released at once and never shown in flight
-                expiredOnArrival(message.receiptHandle(), destination);
                 return;
             }
             track(message.receiptHandle(), new Delivery(destination, message.messageId(),
@@ -369,18 +369,34 @@ public final class SqsEventObserver {
         return false;
     }
 
-    private void expiredOnArrival(String receiptHandle, String destination) {
+    /**
+     * Releases a receipt whose deadline had already passed when its receive was recorded, consuming any pending
+     * record of the same receipt handle (a FIFO receive retry can return it again). Returns {@code false}, leaving
+     * the receipt to normal tracking, when a delete or visibility change of it is in progress: like the sweep, that
+     * operation decides its fate.
+     */
+    private boolean expiredOnArrival(String receiptHandle, String destination) {
         boolean count;
+        Delivery existing;
         synchronized (trackingLock) {
-            count = !closed && !isExactlyCountedLocked(receiptHandle);
+            if (inProgress.containsKey(receiptHandle)) {
+                return false;
+            }
+            existing = unsettled.remove(receiptHandle);
+            boolean pending = overflowed.remove(receiptHandle) != null || existing != null;
+            count = !closed && (pending || !isExactlyCountedLocked(receiptHandle));
             if (count) {
                 markCountedLocked(receiptHandle);
             }
+            if (existing != null && existing.inflight()) {
+                reportInflight(existing.destination(), -1);
+            }
         }
         if (count) {
-            reportSettled(destination, SqsObservabilityConstants.OUTCOME_RELEASED,
-                    SqsObservabilityConstants.REASON_LOCK_LOST, 1);
+            reportSettled(existing != null ? existing.destination() : destination,
+                    SqsObservabilityConstants.OUTCOME_RELEASED, SqsObservabilityConstants.REASON_LOCK_LOST, 1);
         }
+        return true;
     }
 
     // Called with trackingLock held

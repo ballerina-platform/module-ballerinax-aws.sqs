@@ -695,6 +695,59 @@ public class SqsObservabilityTest {
     }
 
     @Test
+    public void testExpiredArrivalWaitsForOperationInProgress() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        Instant receivedAt = observer.now();
+        // A FIFO receive retry returns a receipt handle whose delete is still in progress
+        observer.operationStarted("r1");
+        clock.advance(Duration.ofSeconds(2));
+        observer.received("orders", message("r1", "m1"), 1, Map.of(), receivedAt);
+        Assert.assertEquals(observer.settledCount(), 0, "the delete in progress decides the receipt's fate");
+        observer.settled("orders", "r1", "accepted", null);
+        observer.operationFinished("r1");
+        Assert.assertEquals(observer.settledCount(), 1);
+        Assert.assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testExpiredArrivalConsumesPendingRecords() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        // The same receipt handle is first tracked, then returned again already expired
+        observer.received("orders", message("r1", "m1"), 30, Map.of());
+        Assert.assertEquals(observer.inflight(), 1);
+        Instant receivedAt = observer.now();
+        clock.advance(Duration.ofSeconds(2));
+        observer.received("orders", message("r1", "m1"), 1, Map.of(), receivedAt);
+        Assert.assertEquals(observer.inflight(), 0, "the in-flight count is balanced");
+        Assert.assertEquals(observer.settledCount(), 1);
+        observer.settled("orders", "r1", "accepted", null);
+        Assert.assertEquals(observer.settledCount(), 1, "counted once");
+    }
+
+    @Test
+    public void testExpiredArrivalConsumesOverflowRecord() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        Instant deadline = clock.instant().plusSeconds(3600);
+        for (int i = 0; i < SqsObservabilityConstants.MAX_TRACKED_MESSAGES; i++) {
+            observer.track("r" + i, new SqsEventObserver.Delivery("orders", "m" + i, Map.of(), Map.of(), deadline,
+                    true));
+        }
+        // x is received beyond the tracking limit, then returned again already expired
+        observer.received("orders", message("x", "m"), 30, Map.of());
+        Instant receivedAt = observer.now();
+        clock.advance(Duration.ofSeconds(2));
+        observer.received("orders", message("x", "m"), 1, Map.of(), receivedAt);
+        Assert.assertEquals(observer.settledCount(), 1);
+        // Its overflow record was consumed, so a later delete is not counted again
+        observer.settled("orders", "x", "accepted", null);
+        Assert.assertEquals(observer.settledCount(), 1);
+        observer.closed();
+    }
+
+    @Test
     public void testEvictedDeliveryKeepsOwnership() {
         SqsEventObserver observer = observer(new MutableClock());
         Instant deadline = Instant.now().plusSeconds(3600);
