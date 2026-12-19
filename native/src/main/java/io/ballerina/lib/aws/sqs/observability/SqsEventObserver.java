@@ -311,6 +311,12 @@ public final class SqsEventObserver {
             Instant start = receivedAt != null ? receivedAt : clock.instant();
             Instant deadline = start.plus(inflight ? Duration.ofSeconds(Math.max(0, visibilitySeconds))
                     : MAX_VISIBILITY);
+            if (inflight && !deadline.isAfter(clock.instant())) {
+                // The visibility timeout lapsed before the receive could be recorded: SQS already makes the message
+                // visible again, so it is released at once and never shown in flight
+                expiredOnArrival(message.receiptHandle(), destination);
+                return;
+            }
             track(message.receiptHandle(), new Delivery(destination, message.messageId(),
                     SqsTracingUtil.traceContextOf(message),
                     handOutContext == null ? Map.of() : Map.copyOf(handOutContext), deadline, inflight));
@@ -339,6 +345,7 @@ public final class SqsEventObserver {
             }
             Delivery previous = unsettled.put(receiptHandle, delivery);
             counted.remove(receiptHandle);
+            overflowed.remove(receiptHandle);
             if (previous != null && previous.inflight()) {
                 reportInflight(previous.destination(), -1);
             }
@@ -352,11 +359,28 @@ public final class SqsEventObserver {
     // Called with trackingLock held
     private boolean evictLinkOnlyDelivery() {
         for (Map.Entry<String, Delivery> entry : unsettled.entrySet()) {
-            if (!entry.getValue().inflight() && unsettled.remove(entry.getKey(), entry.getValue())) {
+            if (!entry.getValue().inflight() && !inProgress.containsKey(entry.getKey())
+                    && unsettled.remove(entry.getKey(), entry.getValue())) {
+                // Still ours: keep the ownership record so that its lock loss is counted like a dropped arrival's
+                overflowed.put(entry.getKey(), entry.getValue().destination());
                 return true;
             }
         }
         return false;
+    }
+
+    private void expiredOnArrival(String receiptHandle, String destination) {
+        boolean count;
+        synchronized (trackingLock) {
+            count = !closed && !isExactlyCountedLocked(receiptHandle);
+            if (count) {
+                markCountedLocked(receiptHandle);
+            }
+        }
+        if (count) {
+            reportSettled(destination, SqsObservabilityConstants.OUTCOME_RELEASED,
+                    SqsObservabilityConstants.REASON_LOCK_LOST, 1);
+        }
     }
 
     // Called with trackingLock held
@@ -438,7 +462,8 @@ public final class SqsEventObserver {
                         reportSettled(delivery.destination(), SqsObservabilityConstants.OUTCOME_RELEASED, NONE, 1);
                         reportInflight(delivery.destination(), -1);
                     }
-                } else if (!delivery.deadline().isAfter(clock.instant())) {
+                } else {
+                    // The sweep skipped this message while the operation ran; make sure one runs at its deadline
                     scheduleSweep(delivery.deadline());
                 }
             }
@@ -449,12 +474,18 @@ public final class SqsEventObserver {
 
     // Called with trackingLock held
     private boolean isCountedLocked(String receiptHandle) {
-        Instant now = clock.instant();
-        Instant countedAt = counted.get(receiptHandle);
-        if (countedAt != null) {
-            return now.isBefore(countedAt.plus(SqsObservabilityConstants.COUNTED_RETENTION));
+        if (isExactlyCountedLocked(receiptHandle)) {
+            return true;
         }
-        return countedOverflow != null && countedOverflow.mightContain(receiptHandle, now);
+        return countedOverflow != null && countedOverflow.mightContain(receiptHandle, clock.instant());
+    }
+
+    // Called with trackingLock held. Only the exact record, never the approximate overflow filter, which can match
+    // a receipt handle it never saw
+    private boolean isExactlyCountedLocked(String receiptHandle) {
+        Instant countedAt = counted.get(receiptHandle);
+        return countedAt != null
+                && clock.instant().isBefore(countedAt.plus(SqsObservabilityConstants.COUNTED_RETENTION));
     }
 
     // Called with trackingLock held. Records are kept exactly for COUNTED_RETENTION, oldest first, up to
@@ -539,8 +570,10 @@ public final class SqsEventObserver {
                 // timeout lapsed or the client closed, is not counted again. A lost lock is counted only for a
                 // message this observer received, tracked or beyond the tracking limit: SQS reports a receipt
                 // handle that was never valid the same way.
-                alreadyCounted = (delivery == null && isCountedLocked(receiptHandle))
-                        || (error != null && delivery == null && overflowQueue == null);
+                // A pending receipt, tracked or beyond the limit, is known exactly not to be counted yet: the
+                // approximate history is consulted only when there is no pending record.
+                boolean pending = delivery != null || overflowQueue != null;
+                alreadyCounted = (!pending && isCountedLocked(receiptHandle)) || (error != null && !pending);
                 if (!alreadyCounted) {
                     markCountedLocked(receiptHandle);
                 }
@@ -700,7 +733,10 @@ public final class SqsEventObserver {
             }
             expireLapsedDeliveries();
             synchronized (trackingLock) {
-                unsettled.values().stream().map(Delivery::deadline).min(Instant::compareTo)
+                // A message with an operation in progress is not expired, so its deadline must not set the next
+                // sweep; operationFinished schedules it when the operation ends
+                unsettled.entrySet().stream().filter(entry -> !inProgress.containsKey(entry.getKey()))
+                        .map(entry -> entry.getValue().deadline()).min(Instant::compareTo)
                         .ifPresent(this::scheduleSweep);
             }
         } catch (Throwable t) {

@@ -240,9 +240,10 @@ public final class SqsTracingUtil {
                 failed.addAll(retried.failed());
             } catch (RuntimeException e) {
                 // The first attempt's results stand; the resent entries fail with the error of the resend
+                boolean senderFault = isSenderFault(e);
                 for (SendMessageBatchRequestEntry entry : resend) {
                     failed.add(BatchResultErrorEntry.builder().id(entry.id()).code(errorCodeOf(e))
-                            .senderFault(true).message(e.getMessage()).build());
+                            .senderFault(senderFault).message(e.getMessage()).build());
                 }
             }
         }
@@ -287,6 +288,10 @@ public final class SqsTracingUtil {
     }
 
     private static boolean isSizeRejection(String code, String message) {
+        // An error with no code is not one we recognise; Set.of rejects a null lookup, so check first
+        if (code == null) {
+            return false;
+        }
         if (SIZE_ERROR_CODES.contains(code)) {
             return true;
         }
@@ -295,6 +300,16 @@ public final class SqsTracingUtil {
         }
         String text = message == null ? "" : message.toLowerCase(java.util.Locale.ROOT);
         return text.contains("shorter than") || text.contains("too long") || text.contains("maximum message size");
+    }
+
+    // A request SQS rejected as invalid (HTTP 4xx, not throttling) is the sender's fault; a server error, throttling,
+    // a timeout or a connection failure is not
+    static boolean isSenderFault(Throwable error) {
+        if (error instanceof SqsException sqsException) {
+            int status = sqsException.statusCode();
+            return status >= 400 && status < 500 && !sqsException.isThrottlingException();
+        }
+        return false;
     }
 
     private static String errorCodeOf(Throwable error) {

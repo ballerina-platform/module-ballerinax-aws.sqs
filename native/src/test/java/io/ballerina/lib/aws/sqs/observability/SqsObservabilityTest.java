@@ -429,6 +429,7 @@ public class SqsObservabilityTest {
                 List.of("1"));
         Assert.assertEquals(response.failed().get(0).id(), "2");
         Assert.assertEquals(response.failed().get(0).code(), "RequestThrottled");
+        Assert.assertFalse(response.failed().get(0).senderFault(), "throttling is not the sender's fault");
     }
 
     @Test
@@ -448,6 +449,30 @@ public class SqsObservabilityTest {
         Assert.assertTrue(SqsTracingUtil.isSizeRejection(failure("1", "InvalidParameterValue", "Message too long")));
         Assert.assertFalse(SqsTracingUtil.isSizeRejection(failure("1", "InternalError", "too long")));
         Assert.assertFalse(SqsTracingUtil.isSizeRejection((BatchResultErrorEntry) null));
+        // An error with no SQS error code is not recognised, and does not throw
+        Assert.assertFalse(SqsTracingUtil.isSizeRejection(SqsException.builder().message("502").statusCode(502)
+                .build()));
+        Assert.assertFalse(SqsTracingUtil.isSizeRejection(failure("1", null, "too long")));
+    }
+
+    @Test
+    public void testIsSenderFault() {
+        Assert.assertTrue(SqsTracingUtil.isSenderFault(SqsException.builder().statusCode(400).message("x").build()));
+        Assert.assertFalse(SqsTracingUtil.isSenderFault(SqsException.builder().statusCode(500).message("x")
+                .build()));
+        Assert.assertFalse(SqsTracingUtil.isSenderFault(SdkClientException.builder().message("timeout").build()));
+    }
+
+    @Test
+    public void testBatchResendWithoutCodeIsNotRetried() {
+        SendMessageBatchRequest original = batchRequest(entry("1", "a"));
+        SendMessageBatchRequest traced = withTrace(original);
+        List<SendMessageBatchRequest> sent = new java.util.ArrayList<>();
+        Assert.assertThrows(SqsException.class, () -> SqsTracingUtil.sendBatchWithFallback(traced, original, r -> {
+            sent.add(r);
+            throw SqsException.builder().message("bad gateway").statusCode(502).build();
+        }));
+        Assert.assertEquals(sent.size(), 1, "an unrecognised error is returned as it is");
     }
 
     @Test
@@ -642,13 +667,71 @@ public class SqsObservabilityTest {
         MutableClock clock = new MutableClock();
         SqsEventObserver observer = observer(clock);
         Instant receivedAt = observer.now();
-        // The receive returned, then the thread paused for longer than the visibility timeout
+        // The receive returned, then the thread paused before recording it; the deadline is still ahead
+        clock.advance(Duration.ofSeconds(10));
+        observer.received("orders", message("r1", "m1"), 30, Map.of(), receivedAt);
+        Assert.assertEquals(observer.delivery("r1").deadline(), receivedAt.plusSeconds(30));
+        Assert.assertEquals(observer.inflight(), 1);
+        clock.advance(Duration.ofSeconds(25));
+        observer.expireLapsedDeliveries();
+        Assert.assertEquals(observer.inflight(), 0, "the deadline counted from the receive, not from the record");
+        Assert.assertEquals(observer.settledCount(), 1);
+    }
+
+    @Test
+    public void testReceiptExpiredOnArrivalIsReleasedAtOnce() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        Instant receivedAt = observer.now();
+        // The thread paused for longer than the visibility timeout before recording the receive
         clock.advance(Duration.ofSeconds(2));
         observer.received("orders", message("r1", "m1"), 1, Map.of(), receivedAt);
-        Assert.assertEquals(observer.delivery("r1").deadline(), receivedAt.plusSeconds(1));
-        observer.expireLapsedDeliveries();
-        Assert.assertEquals(observer.inflight(), 0, "an already lapsed receipt is not left in flight");
+        Assert.assertNull(observer.delivery("r1"), "an already lapsed receipt is never shown in flight");
+        Assert.assertEquals(observer.inflight(), 0);
         Assert.assertEquals(observer.settledCount(), 1);
+        // A late delete of it is not counted again
+        observer.settled("orders", "r1", "accepted", null);
+        Assert.assertEquals(observer.settledCount(), 1);
+    }
+
+    @Test
+    public void testEvictedDeliveryKeepsOwnership() {
+        SqsEventObserver observer = observer(new MutableClock());
+        Instant deadline = Instant.now().plusSeconds(3600);
+        for (int i = 0; i < SqsObservabilityConstants.MAX_TRACKED_MESSAGES; i++) {
+            observer.track("r" + i, new SqsEventObserver.Delivery("orders", "m" + i, Map.of(), Map.of(), deadline,
+                    i != 7));
+        }
+        // r7, kept for links only, makes room for a message in flight
+        observer.received("orders", message("in-flight", "m"), 30, Map.of());
+        Assert.assertNull(observer.delivery("r7"));
+        // Its lock loss is still counted, as it was ours
+        observer.settled("orders", "r7", "accepted", ReceiptHandleIsInvalidException.builder().message("x").build());
+        Assert.assertEquals(observer.settledCount(), 1);
+        observer.closed();
+    }
+
+    @Test
+    public void testPendingOverflowReceiptIsNotSuppressedByTheFilter() {
+        SqsEventObserver observer = observer(new MutableClock());
+        // x is counted, then pushed out of the exact record into the approximate filter
+        observer.settled("orders", "x", "accepted", null);
+        for (int i = 0; i < SqsObservabilityConstants.COUNTED_LIMIT + 5; i++) {
+            observer.settled("orders", "other" + i, "accepted", null);
+        }
+        Assert.assertTrue(observer.isCounted("x"));
+        // x then arrives again beyond the tracking limit, so it is pending but not tracked
+        Instant deadline = Instant.now().plusSeconds(3600);
+        for (int i = 0; i < SqsObservabilityConstants.MAX_TRACKED_MESSAGES; i++) {
+            observer.track("r" + i, new SqsEventObserver.Delivery("orders", "m" + i, Map.of(), Map.of(), deadline,
+                    true));
+        }
+        observer.received("orders", message("x", "m"), 30, Map.of());
+        long before = observer.settledCount();
+        // The exact pending record wins over the filter's match
+        observer.settled("orders", "x", "accepted", null);
+        Assert.assertEquals(observer.settledCount(), before + 1);
+        observer.closed();
     }
 
     @Test

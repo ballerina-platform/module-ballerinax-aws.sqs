@@ -654,6 +654,16 @@ function testHandlerSpansOnEveryDelivery() returns error? {
         test:assertTrue(waitUntil(() => listenerSettled(OBS_SPAN_QUEUE, "accepted") >= 3.0));
     });
 
+    // The auto-delete span finishes after the settlement is counted, so wait for the spans themselves
+    test:assertTrue(waitUntil(function() returns boolean {
+        foreach string messageId in messageIds {
+            if !hasSpan("ballerinax/aws.sqs/Listener:delete", {"event.id": messageId})
+                    || !hasSpan("onMessage", {"event.id": messageId}) {
+                return false;
+            }
+        }
+        return true;
+    }), "the handler and auto-delete spans did not finish in time");
     mockextension:Span[] spans = finishedSpans();
     // Every delivery, not only the first, gets a handler span tagged by the connector. The mock tracer propagates
     // no context, so that the handler span is the publisher's child is checked against a real tracer instead.
@@ -742,6 +752,10 @@ function testSettlementAndReceiveSpans() returns error? {
     Error? failedDelete = obsClient->deleteMessage(queueUrl, lost[0].receiptHandle ?: "");
     test:assertTrue(failedDelete is Error);
 
+    // The handler span finishes after the handler counted the message, so wait for the listener's spans themselves
+    test:assertTrue(waitUntil(() => hasSpan("onMessage", {"event.id": viaListenerId})
+        && hasSpan("Caller", {"event.id": viaListenerId, "event.stage": "settled"})),
+        "the handler and Caller spans did not finish in time");
     mockextension:Span[] spans = finishedSpans();
     mockextension:Span handler = check spanOf(spans, "onMessage", {"event.id": viaListenerId});
     mockextension:Span callerDelete = check spanOf(spans, "Caller", {"event.id": viaListenerId,
@@ -864,6 +878,9 @@ function finishedSpans() returns mockextension:Span[] {
     }
     return spans;
 }
+
+function hasSpan(string operation, map<string> tags) returns boolean =>
+    spanOf(finishedSpans(), operation, tags) is mockextension:Span;
 
 // Returns the span whose operation name contains `operation` and whose tags include every given tag
 function spanOf(mockextension:Span[] spans, string operation, map<string> tags) returns mockextension:Span|error {
