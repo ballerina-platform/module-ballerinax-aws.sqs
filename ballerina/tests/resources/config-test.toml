@@ -1,0 +1,9 @@
+# The Gradle build copies this file to tests/Config.toml before the tests run (task copyTestConfig), as Config.toml
+# files are not committed. A tests/Config.toml the build did not write is kept as it is, and then needs the settings
+# below for the observability tests. To run `bal test` outside Gradle, run the Gradle test task once first.
+
+[ballerina.observe]
+metricsEnabled = true
+metricsReporter = "none"
+tracingEnabled = true
+tracingProvider = "mock"

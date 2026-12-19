@@ -61,6 +61,16 @@ allprojects {
 
 }
 
+subprojects {
+    plugins.withId('java') {
+        java {
+            toolchain {
+                languageVersion = JavaLanguageVersion.of(25)
+            }
+        }
+    }
+}
+
 if (tasks.names.contains('build')) {
     tasks.named('build') {
         dependsOn(":aws.sqs-native:build")

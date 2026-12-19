@@ -18,8 +18,13 @@ package io.ballerina.lib.aws.sqs.listener;
 
 import java.util.Objects;
 
+import io.ballerina.lib.aws.sqs.observability.SqsEventObserver;
+import io.ballerina.lib.aws.sqs.observability.SqsObservabilityConstants;
+import io.ballerina.lib.aws.sqs.observability.SqsTracingUtil;
+import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BObject;
+import io.ballerina.runtime.observability.ObserverContext;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 
@@ -41,31 +46,54 @@ public final class Caller {
     /**
      * Acknowledges one or more messages, removing them from the queue.
      *
+     * @param env       The Ballerina runtime environment of the call
      * @param callerObj The Ballerina Caller object containing SQS client and
      *                  message information
      * @return null on success, Error on failure
      */
-    public static Object delete(BObject callerObj) {
+    public static Object delete(Environment env, BObject callerObj) {
+        // Extract the SQS client, queue URL, and messages from the caller object
+        String queueUrl = (String) callerObj.getNativeData(NATIVE_QUEUE_URL);
+        AckMessage ackMessage = (AckMessage) callerObj.getNativeData(NATIVE_ACK_MESSAGES);
+        String receiptHandle = ackMessage == null ? null : ackMessage.receiptHandle();
+        String queueName = SqsEventObserver.queueNameOf(queueUrl);
+        SqsEventObserver observer = SqsEventObserver.of(callerObj);
+        ObserverContext observerContext = SqsTracingUtil.startCall(env, observer, queueName);
+        if (ackMessage != null) {
+            SqsTracingUtil.traceCallerSettlement(observerContext, observer, receiptHandle, callerObj);
+        }
+        observer.operationStarted(receiptHandle);
         try {
-            // Extract the SQS client, queue URL, and messages from the caller object
             SqsClient client = (SqsClient) callerObj.getNativeData(NativeClientAdaptor.NATIVE_SQS_CLIENT);
-            String queueUrl = (String) callerObj.getNativeData(NATIVE_QUEUE_URL);
-            AckMessage ackMessage = (AckMessage) callerObj.getNativeData(NATIVE_ACK_MESSAGES);
-
             if (ackMessage != null) {
-                DeleteMessageRequest req = DeleteMessageRequest.builder()
-                        .queueUrl(queueUrl)
-                        .receiptHandle(ackMessage.receiptHandle())
-                        .build();
-                client.deleteMessage(req);
+                deleteMessage(client, queueUrl, receiptHandle);
+                SqsTracingUtil.traceSettled(observerContext, SqsObservabilityConstants.OUTCOME_ACCEPTED, null);
+                observer.settled(queueName, receiptHandle, SqsObservabilityConstants.OUTCOME_ACCEPTED, null);
+                observer.linkState(true);
             }
         } catch (BError e) {
             return e;
         } catch (Throwable e) {
+            SqsTracingUtil.traceSettled(observerContext, SqsObservabilityConstants.OUTCOME_ACCEPTED, e);
+            observer.settled(queueName, receiptHandle, SqsObservabilityConstants.OUTCOME_ACCEPTED, e);
+            observer.failed(e);
             String msg = "Failed to acknowledge message(s): "
                     + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
             return createError(msg, e);
+        } finally {
+            observer.operationFinished(receiptHandle);
         }
         return null;
+    }
+
+    /**
+     * Deletes one message from a queue.
+     */
+    static void deleteMessage(SqsClient client, String queueUrl, String receiptHandle) {
+        DeleteMessageRequest req = DeleteMessageRequest.builder()
+                .queueUrl(queueUrl)
+                .receiptHandle(receiptHandle)
+                .build();
+        client.deleteMessage(req);
     }
 }

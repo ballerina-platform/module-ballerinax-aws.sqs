@@ -20,6 +20,8 @@ import java.util.Objects;
 
 import io.ballerina.lib.aws.sqs.CommonUtils;
 import io.ballerina.lib.aws.sqs.client.NativeClientAdaptor;
+import io.ballerina.lib.aws.sqs.observability.SqsEventObserver;
+import io.ballerina.lib.aws.sqs.observability.SqsObservabilityConstants;
 import io.ballerina.runtime.api.Environment;
 import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
@@ -74,6 +76,7 @@ public final class Listener {
             // initialize listener state (initially stopped)
             AtomicBoolean listenerStopped = new AtomicBoolean(true);
             bListener.addNativeData(NATIVE_STOPPED, listenerStopped);
+            SqsEventObserver.attach(bListener, SqsObservabilityConstants.TYPE_LISTENER, connectionConfig);
         } catch (BError e) {
             closeSqsClient(bListener);
             return e;
@@ -207,6 +210,8 @@ public final class Listener {
             }
         } catch (Exception e) {
             return CommonUtils.createError("Error occurred while gracefully stopping the Ballerina AWS SQS listener", e);
+        } finally {
+            SqsEventObserver.of(bListener).closed();
         }
         return null;
     }
@@ -234,6 +239,8 @@ public final class Listener {
         } catch (Exception e) {
             return CommonUtils.createError("Error occurred while immediately stopping the Ballerina AWS SQS listener",
                     e);
+        } finally {
+            SqsEventObserver.of(bListener).closed();
         }
         return null;
     }

@@ -5,6 +5,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## Unreleased
 
+### Added
+- Distributed tracing and the `event_*` metrics of the Observability Standard for Event Integrations, for the
+  client and the listener. They are recorded when observability is enabled and change nothing otherwise.
+  - Metrics: `event_total` (published, received and settled messages, with their outcome),
+    `event_bytes_transferred_total`, `event_inprogress` (messages received and not yet deleted or returned),
+    `event_links_active` and `event_internal_operation_duration_seconds` (the listener's polls and auto-deletes).
+    `deleteMessage` settles a message as `accepted`, `changeMessageVisibility` to zero as `released`, and a message
+    whose visibility timeout lapses, or whose receipt handle is no longer valid, as `released` with reason
+    `lock_lost`.
+  - Tracing: the trace context is sent in the `traceparent`, `tracestate` and `baggage` String message attributes,
+    unless the application set a `traceparent` of its own, or adding them would exceed the ten attributes or the
+    1 MiB message (and batch) size SQS allows. A message a queue rejects as too large only because of the trace
+    context is sent again without it. A listener handler span continues the trace of the message it handles;
+    client receive and settlement spans link to the spans that sent and received the messages, and carry the
+    outcome the settlement actually had; the listener's auto-delete has a span of its own,
+    `ballerinax/aws.sqs/Listener:delete`. The parent of a handler span comes from the message attributes, so it
+    records what the publisher sent, not an authenticated relationship: on a queue shared with less-trusted
+    publishers, treat it as a hint, not as provenance.
+  - The runtime's own client and handler metrics carry the `module`, `protocol`, `type`, `destination.template`
+    and `host` tags.
+
+### Changed
+- The package is built with Ballerina 2201.14.2 (Swan Lake Update 14.2) and Java 25. Span links need this
+  distribution. With the new distribution the `ballerinax/aws` dependency resolves to 1.2.2 (was 1.0.2).
+- The package is built with `observabilityIncluded = true`, so the observability modules are packed with it.
+- With tracing enabled, receives also ask SQS for the trace context message attributes. Attributes the
+  application did not ask for are removed before the messages are returned, and `md5OfMessageAttributes` is
+  computed again over the attributes that remain, so the messages are the same as without tracing. A receive
+  that asks for `All` attributes does get the trace context attributes a traced sender added.
+- A message received by `receiveMessage` without a `visibilityTimeout` keeps the queue's own visibility timeout,
+  which the connector does not know. Such messages are not counted in `event_inprogress`, and their visibility
+  lapse is not counted as `released` / `lock_lost`; they are tracked only to link their settlement spans, and their
+  deletes are still counted. Pass `visibilityTimeout` to `receiveMessage` for `event_inprogress` to include them.
+  The listener always sets a visibility timeout, so its messages are always counted.
+- When SQS rejects a message as too large only because of the trace context, for example on a queue with a smaller
+  `MaximumMessageSize`, the message (or the rejected batch entries) is sent again without it. The attributes digest
+  returned for a send covers the application's attributes only.
+- Each client and listener tracks up to 10,000 received messages that are not yet settled. Beyond that, further
+  messages are left out of `event_inprogress` and their settlement spans have no links (their settlement is still
+  counted); a warning is logged the first time this happens.
+
 ## [5.0.0] - 2026-07-29
 
 This release revamps the connector's authentication and region configuration to use the shared

@@ -16,6 +16,7 @@
 
 plugins {
     id 'java'
+    id 'jacoco'
 }
 description = 'AWS SQS API connector for Ballerina.'
 configurations {
@@ -27,12 +28,37 @@ dependencies {
     implementation group: 'org.ballerinalang', name: 'ballerina-runtime', version: "${ballerinaLangVersion}"
     implementation group: 'software.amazon.awssdk', name: 'sqs', version: "${awsJavaSdkVersion}"
     implementation group: 'io.ballerina.lib', name: 'aws-native', version: "${stdlibAwsVersion}"
-    
+    // Provided at run time by the Ballerina runtime
+    implementation group: 'org.slf4j', name: 'slf4j-api', version: "${slf4jVersion}"
+    compileOnly group: 'io.opentelemetry', name: 'opentelemetry-api', version: "${openTelemetryVersion}"
+
+    testImplementation group: 'org.testng', name: 'testng', version: "${testngVersion}"
+    testImplementation group: 'io.opentelemetry', name: 'opentelemetry-api', version: "${openTelemetryVersion}"
 }
 
-tasks.withType(JavaCompile) {    
+tasks.withType(JavaCompile) {
     options.encoding = 'UTF-8'
 }
+
+test {
+    useTestNG()
+    testLogging {
+        showStackTraces = true
+        showStandardStreams = true
+        events "failed"
+        exceptionFormat "full"
+    }
+}
+
+jacocoTestReport {
+    dependsOn test
+    reports {
+        xml.required = true
+    }
+}
+
+test.finalizedBy jacocoTestReport
+
 jar {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     dependsOn configurations.dist

@@ -23,6 +23,10 @@ module io.ballerina.stdlib.java.aws.sqs {
     requires software.amazon.awssdk.awscore;
     requires transitive io.ballerina.runtime;
     requires software.amazon.awssdk.core;
+    requires software.amazon.awssdk.endpoints;
+    requires org.slf4j;
+    // Provided by the Ballerina runtime, which bundles the OpenTelemetry API
+    requires static io.opentelemetry.api;
 
     exports io.ballerina.lib.aws.sqs;
 }
