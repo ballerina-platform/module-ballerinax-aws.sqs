@@ -23,6 +23,7 @@ import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
 import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
 import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.MessageAttributeValue;
 import software.amazon.awssdk.services.sqs.model.MessageNotInflightException;
@@ -31,7 +32,10 @@ import software.amazon.awssdk.services.sqs.model.ReceiptHandleIsInvalidException
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
 import software.amazon.awssdk.services.sqs.model.SqsException;
 
 import java.io.IOException;
@@ -236,7 +240,9 @@ public class SqsObservabilityTest {
         // SQS matches a prefix up to its dot, so trace.* does not cover traceparent
         Assert.assertEquals(SqsTracingUtil.addedTraceAttributes(List.of("trace.*")),
                 List.of("traceparent", "tracestate", "baggage"));
-        Assert.assertEquals(SqsTracingUtil.addedTraceAttributes(List.of("ALL", "baggage")), List.of());
+        // Attribute names are case-sensitive: ALL is an ordinary name, not the All wildcard
+        Assert.assertEquals(SqsTracingUtil.addedTraceAttributes(List.of("ALL", "baggage")),
+                List.of("traceparent", "tracestate"));
     }
 
     @Test
@@ -306,6 +312,142 @@ public class SqsObservabilityTest {
         long available = SqsObservabilityConstants.MAX_MESSAGE_BYTES - SqsTracingUtil.messageSize(body, null);
         Assert.assertEquals(available, 0);
         Assert.assertNull(SqsTracingUtil.withTraceContext(Map.of("traceparent", TRACEPARENT), null, available));
+    }
+
+    // --- Sending again without the trace context -----------------------------------------------------------------
+
+    @Test
+    public void testSendWithoutInjectionSendsOnce() {
+        SendMessageRequest request = sendRequest("body", Map.of());
+        List<SendMessageRequest> sent = new java.util.ArrayList<>();
+        SendMessageResponse response = SqsTracingUtil.sendWithFallback(request, request, r -> {
+            sent.add(r);
+            return SendMessageResponse.builder().messageId("m1").md5OfMessageAttributes("broker").build();
+        });
+        Assert.assertEquals(sent, List.of(request));
+        Assert.assertEquals(response.md5OfMessageAttributes(), "broker", "nothing injected, nothing to restore");
+    }
+
+    @Test
+    public void testSendRestoresApplicationDigest() {
+        SendMessageRequest original = sendRequest("body", Map.of("orderId", stringAttribute("1")));
+        SendMessageRequest traced = withTrace(original);
+        SendMessageResponse response = SqsTracingUtil.sendWithFallback(traced, original,
+                r -> SendMessageResponse.builder().messageId("m1").md5OfMessageAttributes("over-all").build());
+        Assert.assertEquals(response.md5OfMessageAttributes(), sdkAttributesMd5(original.messageAttributes()));
+        SendMessageRequest bare = sendRequest("body", Map.of());
+        Assert.assertNull(SqsTracingUtil.sendWithFallback(withTrace(bare), bare,
+                r -> SendMessageResponse.builder().md5OfMessageAttributes("x").build()).md5OfMessageAttributes(),
+                "the application sent no attributes, so it gets no digest");
+    }
+
+    @Test
+    public void testSendTooLargeIsSentAgainWithoutTraceContext() {
+        SendMessageRequest original = sendRequest("body", Map.of());
+        SendMessageRequest traced = withTrace(original);
+        List<SendMessageRequest> sent = new java.util.ArrayList<>();
+        SendMessageResponse response = SqsTracingUtil.sendWithFallback(traced, original, r -> {
+            sent.add(r);
+            if (r == traced) {
+                throw sqsError("InvalidParameterValue",
+                        "One or more parameters are invalid. Reason: Message must be shorter than 1024 bytes.");
+            }
+            return SendMessageResponse.builder().messageId("m1").build();
+        });
+        Assert.assertEquals(sent, List.of(traced, original));
+        Assert.assertEquals(response.messageId(), "m1");
+    }
+
+    @Test
+    public void testSendOtherFailureIsNotRetried() {
+        SendMessageRequest original = sendRequest("body", Map.of());
+        SendMessageRequest traced = withTrace(original);
+        List<SendMessageRequest> sent = new java.util.ArrayList<>();
+        Assert.assertThrows(SqsException.class, () -> SqsTracingUtil.sendWithFallback(traced, original, r -> {
+            sent.add(r);
+            throw sqsError("AccessDenied", "no");
+        }));
+        Assert.assertEquals(sent.size(), 1);
+    }
+
+    @Test
+    public void testBatchTooLargeIsSentAgainWithoutTraceContext() {
+        SendMessageBatchRequest original = batchRequest(entry("1", "a"), entry("2", "b"));
+        SendMessageBatchRequest traced = withTrace(original);
+        List<SendMessageBatchRequest> sent = new java.util.ArrayList<>();
+        SendMessageBatchResponse response = SqsTracingUtil.sendBatchWithFallback(traced, original, r -> {
+            sent.add(r);
+            if (r == traced) {
+                throw sqsError("BatchRequestTooLong", "too long");
+            }
+            return SendMessageBatchResponse.builder().successful(success("1"), success("2")).build();
+        });
+        Assert.assertEquals(sent, List.of(traced, original));
+        Assert.assertEquals(response.successful().size(), 2);
+    }
+
+    @Test
+    public void testBatchEntriesTooLargeAreResentWithoutTraceContext() {
+        SendMessageBatchRequest original = batchRequest(entry("1", "a"), entry("2", "b"), entry("3", "c"));
+        SendMessageBatchRequest traced = withTrace(original);
+        List<SendMessageBatchRequest> sent = new java.util.ArrayList<>();
+        SendMessageBatchResponse response = SqsTracingUtil.sendBatchWithFallback(traced, original, r -> {
+            sent.add(r);
+            if (r == traced) {
+                return SendMessageBatchResponse.builder()
+                        .successful(SendMessageBatchResultEntry.builder().id("1").messageId("m1")
+                                .md5OfMessageAttributes("over-all").build())
+                        .failed(failure("2", "InvalidParameterValue", "Message must be shorter than 10 bytes."),
+                                failure("3", "InternalError", "boom"))
+                        .build();
+            }
+            return SendMessageBatchResponse.builder().successful(success("2")).build();
+        });
+        Assert.assertEquals(sent.size(), 2);
+        Assert.assertEquals(sent.get(1).entries(), List.of(original.entries().get(1)),
+                "only the entry rejected for size is sent again, as the application built it");
+        Assert.assertEquals(response.successful().stream().map(SendMessageBatchResultEntry::id).toList(),
+                List.of("1", "2"));
+        Assert.assertEquals(response.failed().stream().map(BatchResultErrorEntry::id).toList(), List.of("3"));
+        Assert.assertNull(response.successful().get(0).md5OfMessageAttributes(),
+                "the application sent no attributes, so it gets no digest");
+    }
+
+    @Test
+    public void testBatchResendFailureKeepsFirstResults() {
+        SendMessageBatchRequest original = batchRequest(entry("1", "a"), entry("2", "b"));
+        SendMessageBatchRequest traced = withTrace(original);
+        SendMessageBatchResponse response = SqsTracingUtil.sendBatchWithFallback(traced, original, r -> {
+            if (r == traced) {
+                return SendMessageBatchResponse.builder().successful(success("1"))
+                        .failed(failure("2", "InvalidParameterValue", "Message must be shorter than 10 bytes."))
+                        .build();
+            }
+            throw sqsError("RequestThrottled", "slow down");
+        });
+        Assert.assertEquals(response.successful().stream().map(SendMessageBatchResultEntry::id).toList(),
+                List.of("1"));
+        Assert.assertEquals(response.failed().get(0).id(), "2");
+        Assert.assertEquals(response.failed().get(0).code(), "RequestThrottled");
+    }
+
+    @Test
+    public void testBatchWithoutInjectionSendsOnce() {
+        SendMessageBatchRequest original = batchRequest(entry("1", "a"));
+        SendMessageBatchResponse expected = SendMessageBatchResponse.builder().successful(success("1")).build();
+        Assert.assertSame(SqsTracingUtil.sendBatchWithFallback(original, original, r -> expected), expected);
+    }
+
+    @Test
+    public void testIsSizeRejection() {
+        Assert.assertTrue(SqsTracingUtil.isSizeRejection(sqsError("BatchRequestTooLong", "x")));
+        Assert.assertTrue(SqsTracingUtil.isSizeRejection(new RuntimeException(
+                sqsError("InvalidParameterValue", "Message must be shorter than 262144 bytes."))));
+        Assert.assertFalse(SqsTracingUtil.isSizeRejection(sqsError("InvalidParameterValue", "bad delay")));
+        Assert.assertFalse(SqsTracingUtil.isSizeRejection(new IllegalStateException("x")));
+        Assert.assertTrue(SqsTracingUtil.isSizeRejection(failure("1", "InvalidParameterValue", "Message too long")));
+        Assert.assertFalse(SqsTracingUtil.isSizeRejection(failure("1", "InternalError", "too long")));
+        Assert.assertFalse(SqsTracingUtil.isSizeRejection((BatchResultErrorEntry) null));
     }
 
     @Test
@@ -492,6 +634,135 @@ public class SqsObservabilityTest {
         observer.settled("orders", "r1", "accepted", null);
         Assert.assertEquals(observer.inflight(), 0);
         Assert.assertNull(observer.delivery("r1"));
+        Assert.assertEquals(observer.settledCount(), 1);
+    }
+
+    @Test
+    public void testDeadlineCountsFromWhenTheReceiveReturned() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        Instant receivedAt = observer.now();
+        // The receive returned, then the thread paused for longer than the visibility timeout
+        clock.advance(Duration.ofSeconds(2));
+        observer.received("orders", message("r1", "m1"), 1, Map.of(), receivedAt);
+        Assert.assertEquals(observer.delivery("r1").deadline(), receivedAt.plusSeconds(1));
+        observer.expireLapsedDeliveries();
+        Assert.assertEquals(observer.inflight(), 0, "an already lapsed receipt is not left in flight");
+        Assert.assertEquals(observer.settledCount(), 1);
+    }
+
+    @Test
+    public void testLockLossBeyondTrackingLimitIsCountedOnce() {
+        SqsEventObserver observer = observer(new MutableClock());
+        Instant deadline = Instant.now().plusSeconds(3600);
+        for (int i = 0; i < SqsObservabilityConstants.MAX_TRACKED_MESSAGES; i++) {
+            observer.track("r" + i, new SqsEventObserver.Delivery("orders", "m" + i, Map.of(), Map.of(), deadline,
+                    true));
+        }
+        observer.received("payments", message("overflow", "m"), 30, Map.of());
+        Assert.assertNull(observer.delivery("overflow"));
+        Throwable lockLost = ReceiptHandleIsInvalidException.builder().message("x").build();
+        observer.settled("payments", "overflow", "accepted", lockLost);
+        observer.settled("payments", "overflow", "accepted", lockLost);
+        Assert.assertEquals(observer.settledCount(), 1, "a message beyond the limit counts like a tracked one, once");
+        observer.closed();
+    }
+
+    @Test
+    public void testLockLossOfUnknownReceiptHandleIsNotCounted() {
+        SqsEventObserver observer = observer(new MutableClock());
+        // SQS reports a receipt handle that never held a message of ours the same way as a lost lock
+        observer.settled("orders", "not-a-handle", "accepted",
+                ReceiptHandleIsInvalidException.builder().message("x").build());
+        Assert.assertEquals(observer.settledCount(), 0);
+        Assert.assertFalse(observer.isCounted("not-a-handle"));
+    }
+
+    @Test
+    public void testSettlementRecordIsNotEvictedByOtherSettlements() {
+        SqsEventObserver observer = observer(new MutableClock());
+        observer.settled("orders", "r1", "accepted", null);
+        for (int i = 0; i < SqsObservabilityConstants.MAX_TRACKED_MESSAGES + 10; i++) {
+            observer.settled("orders", "other" + i, "accepted", null);
+        }
+        long before = observer.settledCount();
+        observer.settled("orders", "r1", "accepted", null);
+        Assert.assertEquals(observer.settledCount(), before, "r1 was already counted");
+    }
+
+    @Test
+    public void testSettlementRecordExpiresAfterRetention() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        observer.settled("orders", "r1", "accepted", null);
+        Assert.assertTrue(observer.isCounted("r1"));
+        clock.advance(SqsObservabilityConstants.COUNTED_RETENTION.plusSeconds(1));
+        Assert.assertFalse(observer.isCounted("r1"));
+    }
+
+    @Test
+    public void testCloseLeavesSettlementInProgressToItsResult() {
+        SqsEventObserver observer = observer(new MutableClock());
+        observer.received("orders", message("r1", "m1"), 30, Map.of());
+        observer.received("orders", message("r2", "m2"), 30, Map.of());
+        observer.operationStarted("r1");
+        observer.closed();
+        // Only r2 is released; r1's delete is still in progress
+        Assert.assertEquals(observer.settledCount(), 1);
+        observer.settled("orders", "r1", "accepted", null);
+        observer.operationFinished("r1");
+        Assert.assertEquals(observer.settledCount(), 2);
+        Assert.assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testFailedSettlementAfterCloseReleasesMessage() {
+        SqsEventObserver observer = observer(new MutableClock());
+        observer.received("orders", message("r1", "m1"), 30, Map.of());
+        observer.operationStarted("r1");
+        observer.closed();
+        Assert.assertEquals(observer.settledCount(), 0);
+        // The delete failed for another reason: nothing will settle it now, so it goes back to the queue
+        observer.settled("orders", "r1", "accepted", new IllegalStateException("throttled"));
+        observer.operationFinished("r1");
+        Assert.assertEquals(observer.settledCount(), 1);
+        Assert.assertEquals(observer.tracked(), 0);
+    }
+
+    @Test
+    public void testSweepWaitsForVisibilityChangeInProgress() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        observer.received("orders", message("r1", "m1"), 30, Map.of());
+        observer.operationStarted("r1");
+        clock.advance(Duration.ofSeconds(31));
+        observer.expireLapsedDeliveries();
+        Assert.assertEquals(observer.inflight(), 1, "the extension may already be applied by SQS");
+        observer.visibilityChanged("r1", 60);
+        observer.operationFinished("r1");
+        observer.expireLapsedDeliveries();
+        Assert.assertEquals(observer.inflight(), 1);
+        Assert.assertEquals(observer.settledCount(), 0);
+        // Nested operations on one receipt handle
+        observer.operationStarted("r1");
+        observer.operationStarted("r1");
+        observer.operationFinished("r1");
+        observer.operationFinished("r1");
+        observer.operationFinished("unknown");
+        observer.operationStarted(null);
+    }
+
+    @Test
+    public void testLapseDuringOperationIsExpiredAfterIt() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        observer.received("orders", message("r1", "m1"), 30, Map.of());
+        observer.operationStarted("r1");
+        clock.advance(Duration.ofSeconds(31));
+        // The visibility change failed for another reason, so the old deadline stands and has passed
+        observer.operationFinished("r1");
+        observer.expireLapsedDeliveries();
+        Assert.assertEquals(observer.inflight(), 0);
         Assert.assertEquals(observer.settledCount(), 1);
     }
 
@@ -751,6 +1022,44 @@ public class SqsObservabilityTest {
     }
 
     // --- Helpers ------------------------------------------------------------------------------------------------
+
+    private static SendMessageRequest sendRequest(String body, Map<String, MessageAttributeValue> attributes) {
+        return SendMessageRequest.builder().queueUrl("q").messageBody(body).messageAttributes(attributes).build();
+    }
+
+    // The request as trace injection leaves it: a new request with the traceparent added
+    private static SendMessageRequest withTrace(SendMessageRequest request) {
+        return request.toBuilder().messageAttributes(withTraceContext(Map.of("traceparent", TRACEPARENT),
+                request.messageAttributes())).build();
+    }
+
+    private static SendMessageBatchRequestEntry entry(String id, String body) {
+        return SendMessageBatchRequestEntry.builder().id(id).messageBody(body).build();
+    }
+
+    private static SendMessageBatchRequest batchRequest(SendMessageBatchRequestEntry... entries) {
+        return SendMessageBatchRequest.builder().queueUrl("q").entries(entries).build();
+    }
+
+    private static SendMessageBatchRequest withTrace(SendMessageBatchRequest request) {
+        return request.toBuilder().entries(request.entries().stream()
+                .map(e -> e.toBuilder().messageAttributes(withTraceContext(Map.of("traceparent", TRACEPARENT),
+                        e.messageAttributes())).build())
+                .toList()).build();
+    }
+
+    private static SendMessageBatchResultEntry success(String id) {
+        return SendMessageBatchResultEntry.builder().id(id).messageId("m" + id).build();
+    }
+
+    private static BatchResultErrorEntry failure(String id, String code, String message) {
+        return BatchResultErrorEntry.builder().id(id).code(code).message(message).senderFault(true).build();
+    }
+
+    private static SqsException sqsError(String code, String message) {
+        return (SqsException) SqsException.builder().message(message)
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode(code).errorMessage(message).build()).build();
+    }
 
     // Trace context injection with no size limit in the way
     private static Map<String, MessageAttributeValue> withTraceContext(Map<String, String> traceContext,

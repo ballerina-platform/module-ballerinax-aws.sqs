@@ -347,18 +347,19 @@ function testImmediateStopReleasesUnsettledMessages() returns error? {
     };
     Listener immediateListener = check new (obsConnection, {pollInterval: 0.1, waitTime: 1});
     check immediateListener.attach(keepService);
-    check immediateListener.'start();
-    _ = check obsClient->sendMessage(queueUrl, "never deleted");
-    test:assertTrue(waitUntil(function() returns boolean {
-        lock {
-            return immediateHandled >= 1;
-        }
-    }), "the listener did not handle the message in time");
-    test:assertEquals(inflight(OBS_IMMEDIATE_QUEUE, "listener"), 1.0);
-    check immediateListener.immediateStop();
-    test:assertEquals(listenerSettled(OBS_IMMEDIATE_QUEUE, "released"), 1.0);
-    test:assertEquals(inflight(OBS_IMMEDIATE_QUEUE, "listener"), 0.0);
-    test:assertEquals(linksActive("listener"), 0.0);
+    return withListener(immediateListener, function() returns error? {
+        _ = check obsClient->sendMessage(queueUrl, "never deleted");
+        test:assertTrue(waitUntil(function() returns boolean {
+            lock {
+                return immediateHandled >= 1;
+            }
+        }), "the listener did not handle the message in time");
+        test:assertEquals(inflight(OBS_IMMEDIATE_QUEUE, "listener"), 1.0);
+        check immediateListener.immediateStop();
+        test:assertEquals(listenerSettled(OBS_IMMEDIATE_QUEUE, "released"), 1.0);
+        test:assertEquals(inflight(OBS_IMMEDIATE_QUEUE, "listener"), 0.0);
+        test:assertEquals(linksActive("listener"), 0.0);
+    });
 }
 
 isolated int autoHandled = 0;
@@ -416,68 +417,72 @@ function testListenerEventMetrics() returns error? {
     check obsListener.attach(callerService);
     check obsListener.attach(panicService);
     test:assertEquals(linksActive("listener"), 0.0, "a listener that has not polled yet has no link");
-    check obsListener.'start();
+    return withListener(obsListener, function() returns error? {
+        _ = check obsClient->sendMessage(autoUrl, "a1");
+        _ = check obsClient->sendMessage(autoUrl, "a2");
+        _ = check obsClient->sendMessage(autoUrl, "fail");
+        _ = check obsClient->sendMessage(callerUrl, "c1");
+        _ = check obsClient->sendMessage(callerUrl, "c2");
+        _ = check obsClient->sendMessage(callerUrl, "keep");
+        _ = check obsClient->sendMessage(panicUrl, "p1");
 
-    _ = check obsClient->sendMessage(autoUrl, "a1");
-    _ = check obsClient->sendMessage(autoUrl, "a2");
-    _ = check obsClient->sendMessage(autoUrl, "fail");
-    _ = check obsClient->sendMessage(callerUrl, "c1");
-    _ = check obsClient->sendMessage(callerUrl, "c2");
-    _ = check obsClient->sendMessage(callerUrl, "keep");
-    _ = check obsClient->sendMessage(panicUrl, "p1");
+        boolean done = waitUntil(function() returns boolean {
+            lock {
+                if autoHandled < 3 {
+                    return false;
+                }
+            }
+            lock {
+                if callerHandled < 3 {
+                    return false;
+                }
+            }
+            lock {
+                return panicErrors >= 1;
+            }
+        });
+        test:assertTrue(done, "the listener did not handle every message in time");
+        // A settlement is counted before the in-flight gauge goes down, so wait for both
+        test:assertTrue(waitUntil(() => listenerSettled(OBS_AUTO_QUEUE, "accepted") >= 3.0
+            && inflight(OBS_AUTO_QUEUE, "listener") == 0.0
+            && listenerSettled(OBS_CALLER_QUEUE, "accepted") >= 2.0
+            && inflight(OBS_CALLER_QUEUE, "listener") == 1.0));
 
-    boolean done = waitUntil(function() returns boolean {
-        lock {
-            if autoHandled < 3 {
-                return false;
-            }
-        }
-        lock {
-            if callerHandled < 3 {
-                return false;
-            }
-        }
-        lock {
-            return panicErrors >= 1;
-        }
+        map<string> auto = {"type": "listener", "destination.template": OBS_AUTO_QUEUE};
+        test:assertEquals(eventTotal(merged(auto, {"event.stage": "received", "event.outcome": "success",
+            "handler.name": "none"})), 3.0);
+        // The listener deletes a message whose handler returned an error, as it did before observability
+        test:assertEquals(listenerSettled(OBS_AUTO_QUEUE, "accepted"), 3.0);
+        test:assertEquals(listenerSettled(OBS_CALLER_QUEUE, "accepted"), 2.0);
+        test:assertEquals(inflight(OBS_AUTO_QUEUE, "listener"), 0.0);
+        test:assertEquals(inflight(OBS_CALLER_QUEUE, "listener"), 1.0);
+        test:assertEquals(inflight(OBS_PANIC_QUEUE, "listener"), 1.0);
+        test:assertEquals(linksActive("listener"), 1.0);
+
+        observe:Metric[] polls = metricsOf("event_internal_operation_duration_seconds",
+            {"type": "listener", "operation.type": "poll", "error.type": "none"});
+        test:assertTrue(polls.length() >= 3, "every queue's poll is timed");
+        observe:Metric[] settles = metricsOf("event_internal_operation_duration_seconds",
+            merged(auto, {"operation.type": "settle", "error.type": "none"}));
+        test:assertEquals(settles.length(), 1);
+
+        observe:Metric[] handlers = from observe:Metric metric in observe:getAllMetrics()
+            where metric.name == "requests_total" && metric.tags["module"] == "aws.sqs"
+                && metric.tags["type"] == "listener"
+            select metric;
+        test:assertTrue(handlers.length() > 0, "the runtime's handler metrics have no aws.sqs identity tags");
+
+        check obsListener.gracefulStop();
+
+        // Messages still unsettled when the listener stops go back to the queue, and nothing stays in flight
+        test:assertEquals(listenerSettled(OBS_CALLER_QUEUE, "released"), 1.0);
+        test:assertEquals(listenerSettled(OBS_PANIC_QUEUE, "released"), 1.0);
+        test:assertEquals(inflight(OBS_CALLER_QUEUE, "listener"), 0.0);
+        test:assertEquals(inflight(OBS_PANIC_QUEUE, "listener"), 0.0);
+        test:assertEquals(linksActive("listener"), 0.0);
+        test:assertEquals(mockQueueDepth(OBS_AUTO_QUEUE), 0);
+        test:assertEquals(mockQueueDepth(OBS_CALLER_QUEUE), 1);
     });
-    test:assertTrue(done, "the listener did not handle every message in time");
-    test:assertTrue(waitUntil(() => listenerSettled(OBS_AUTO_QUEUE, "accepted") >= 3.0));
-
-    map<string> auto = {"type": "listener", "destination.template": OBS_AUTO_QUEUE};
-    test:assertEquals(eventTotal(merged(auto, {"event.stage": "received", "event.outcome": "success",
-        "handler.name": "none"})), 3.0);
-    // The listener deletes a message whose handler returned an error, as it did before observability
-    test:assertEquals(listenerSettled(OBS_AUTO_QUEUE, "accepted"), 3.0);
-    test:assertEquals(listenerSettled(OBS_CALLER_QUEUE, "accepted"), 2.0);
-    test:assertEquals(inflight(OBS_AUTO_QUEUE, "listener"), 0.0);
-    test:assertEquals(inflight(OBS_CALLER_QUEUE, "listener"), 1.0);
-    test:assertEquals(inflight(OBS_PANIC_QUEUE, "listener"), 1.0);
-    test:assertEquals(linksActive("listener"), 1.0);
-
-    observe:Metric[] polls = metricsOf("event_internal_operation_duration_seconds",
-        {"type": "listener", "operation.type": "poll", "error.type": "none"});
-    test:assertTrue(polls.length() >= 3, "every queue's poll is timed");
-    observe:Metric[] settles = metricsOf("event_internal_operation_duration_seconds",
-        merged(auto, {"operation.type": "settle", "error.type": "none"}));
-    test:assertEquals(settles.length(), 1);
-
-    observe:Metric[] handlers = from observe:Metric metric in observe:getAllMetrics()
-        where metric.name == "requests_total" && metric.tags["module"] == "aws.sqs"
-            && metric.tags["type"] == "listener"
-        select metric;
-    test:assertTrue(handlers.length() > 0, "the runtime's handler metrics have no aws.sqs identity tags");
-
-    check obsListener.gracefulStop();
-
-    // Messages still unsettled when the listener stops go back to the queue, and nothing stays in flight
-    test:assertEquals(listenerSettled(OBS_CALLER_QUEUE, "released"), 1.0);
-    test:assertEquals(listenerSettled(OBS_PANIC_QUEUE, "released"), 1.0);
-    test:assertEquals(inflight(OBS_CALLER_QUEUE, "listener"), 0.0);
-    test:assertEquals(inflight(OBS_PANIC_QUEUE, "listener"), 0.0);
-    test:assertEquals(linksActive("listener"), 0.0);
-    test:assertEquals(mockQueueDepth(OBS_AUTO_QUEUE), 0);
-    test:assertEquals(mockQueueDepth(OBS_CALLER_QUEUE), 1);
 }
 
 isolated int undeletableReceived = 0;
@@ -523,20 +528,20 @@ function testFailedDeletesReleaseMessages() returns error? {
     Listener failingListener = check new (obsConnection, {pollInterval: 0.1, waitTime: 1});
     check failingListener.attach(autoService);
     check failingListener.attach(callerService);
-    check failingListener.'start();
-    _ = check obsClient->sendMessage(autoUrl, MOCK_UNDELETABLE_BODY);
-    _ = check obsClient->sendMessage(callerUrl, MOCK_UNDELETABLE_BODY);
-    test:assertTrue(waitUntil(function() returns boolean {
-        lock {
-            if undeletableErrors < 1 {
-                return false;
+    check withListener(failingListener, function() returns error? {
+        _ = check obsClient->sendMessage(autoUrl, MOCK_UNDELETABLE_BODY);
+        _ = check obsClient->sendMessage(callerUrl, MOCK_UNDELETABLE_BODY);
+        test:assertTrue(waitUntil(function() returns boolean {
+            lock {
+                if undeletableErrors < 1 {
+                    return false;
+                }
             }
-        }
-        lock {
-            return callerDeleteErrors >= 1;
-        }
-    }), "the failed deletes were not reported in time");
-    check failingListener.gracefulStop();
+            lock {
+                return callerDeleteErrors >= 1;
+            }
+        }), "the failed deletes were not reported in time");
+    });
     lock {
         test:assertEquals(undeletableReceived, 1);
     }
@@ -569,12 +574,13 @@ function testPollFailureStopsListener() returns error? {
     };
     Listener missingListener = check new (obsConnection, {pollInterval: 0.1, waitTime: 1});
     check missingListener.attach(missingService);
-    check missingListener.'start();
-    // The listener stops itself when its queue does not exist, as it did before observability
-    test:assertTrue(waitUntil(function() returns boolean {
-        boolean|Error live = isLive(missingListener);
-        return live is boolean && !live;
-    }), "the listener did not stop");
+    check withListener(missingListener, function() returns error? {
+        // The listener stops itself when its queue does not exist, as it did before observability
+        test:assertTrue(waitUntil(function() returns boolean {
+            boolean|Error live = isLive(missingListener);
+            return live is boolean && !live;
+        }), "the listener did not stop");
+    });
     // An error answer shows SQS was reached, so the link went up, and it is closed once the listener stops
     test:assertTrue(waitUntil(() => linksActive("listener") == 0.0), "the stopped listener still has a link");
     observe:Metric[] failedPolls = metricsOf("event_internal_operation_duration_seconds",
@@ -634,20 +640,19 @@ function testHandlerSpansOnEveryDelivery() returns error? {
     };
     Listener spanListener = check new (obsConnection, {pollInterval: 0.1, waitTime: 1});
     check spanListener.attach(spanService);
-    check spanListener.'start();
-
     string[] messageIds = [];
-    foreach string body in ["s1", "s2", "s3"] {
-        SendMessageResponse sent = check obsClient->sendMessage(queueUrl, body);
-        messageIds.push(sent.messageId);
-    }
-    test:assertTrue(waitUntil(function() returns boolean {
-        lock {
-            return spanHandled >= 3;
+    check withListener(spanListener, function() returns error? {
+        foreach string body in ["s1", "s2", "s3"] {
+            SendMessageResponse sent = check obsClient->sendMessage(queueUrl, body);
+            messageIds.push(sent.messageId);
         }
-    }), "the listener did not handle every message in time");
-    test:assertTrue(waitUntil(() => listenerSettled(OBS_SPAN_QUEUE, "accepted") >= 3.0));
-    check spanListener.gracefulStop();
+        test:assertTrue(waitUntil(function() returns boolean {
+            lock {
+                return spanHandled >= 3;
+            }
+        }), "the listener did not handle every message in time");
+        test:assertTrue(waitUntil(() => listenerSettled(OBS_SPAN_QUEUE, "accepted") >= 3.0));
+    });
 
     mockextension:Span[] spans = finishedSpans();
     // Every delivery, not only the first, gets a handler span tagged by the connector. The mock tracer propagates
@@ -698,14 +703,17 @@ function testSettlementAndReceiveSpans() returns error? {
     };
     Listener callerListener = check new (obsConnection, {pollInterval: 0.1, waitTime: 1});
     check callerListener.attach(callerService);
-    check callerListener.'start();
-    SendMessageResponse viaListener = check obsClient->sendMessage(queueUrl, "settle me");
-    test:assertTrue(waitUntil(function() returns boolean {
-        lock {
-            return spanCallerHandled >= 1;
-        }
-    }), "the listener did not handle the message in time");
-    check callerListener.gracefulStop();
+    string[] listenerMessageIds = [];
+    check withListener(callerListener, function() returns error? {
+        SendMessageResponse sent = check obsClient->sendMessage(queueUrl, "settle me");
+        listenerMessageIds.push(sent.messageId);
+        test:assertTrue(waitUntil(function() returns boolean {
+            lock {
+                return spanCallerHandled >= 1;
+            }
+        }), "the listener did not handle the message in time");
+    });
+    string viaListenerId = listenerMessageIds[0];
 
     // A client receive and delete, outside any listener
     SendMessageResponse viaClient = check obsClient->sendMessage(queueUrl, "receive me");
@@ -735,8 +743,8 @@ function testSettlementAndReceiveSpans() returns error? {
     test:assertTrue(failedDelete is Error);
 
     mockextension:Span[] spans = finishedSpans();
-    mockextension:Span handler = check spanOf(spans, "onMessage", {"event.id": viaListener.messageId});
-    mockextension:Span callerDelete = check spanOf(spans, "Caller", {"event.id": viaListener.messageId,
+    mockextension:Span handler = check spanOf(spans, "onMessage", {"event.id": viaListenerId});
+    mockextension:Span callerDelete = check spanOf(spans, "Caller", {"event.id": viaListenerId,
         "event.stage": "settled", "event.outcome": "accepted"});
     test:assertEquals(callerDelete.parentId, handler.spanId, "the Caller delete span is not the handler's child");
     test:assertEquals(callerDelete.traceId, handler.traceId);
@@ -770,6 +778,17 @@ function testSettlementAndReceiveSpans() returns error? {
 }
 
 // --- Helpers ---------------------------------------------------------------------------------------------------
+
+// Starts a listener, runs the body and stops the listener whatever the body did, so that a failed send or assertion
+// does not leave it polling and holding a link in the shared metrics. Stopping a stopped listener does nothing, so
+// the body may stop it itself to assert what stopping does.
+function withListener(Listener 'listener, function () returns error? body) returns error? {
+    check 'listener.'start();
+    error? result = trap body();
+    error? stopped = 'listener.gracefulStop();
+    check result;
+    return stopped;
+}
 
 function metricsOf(string name, map<string> filter) returns observe:Metric[] {
     return from observe:Metric metric in observe:getAllMetrics()

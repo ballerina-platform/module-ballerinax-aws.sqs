@@ -20,6 +20,7 @@
 
 import ballerina/crypto;
 import ballerina/http;
+import ballerina/lang.array;
 import ballerina/time;
 
 const int MOCK_SQS_PORT = 9590;
@@ -384,8 +385,8 @@ isolated function md5Hex(string value) returns string {
     return crypto:hashMd5(value.toBytes()).toBase16();
 }
 
-// The digest SQS returns for message attributes: for each attribute in name order, the length-prefixed name, data
-// type and value, with a transport byte of 1 for a string value and 2 for a binary one
+// The digest SQS returns for message attributes: for each attribute in name order, the length-prefixed name and data
+// type, then a transport byte of 1 and the length-prefixed string value, or 2 and the length-prefixed binary value
 isolated function attributesMd5(map<json> attributes) returns string {
     byte[] buffer = [];
     string[] names = attributes.keys().sort(key = isolated function(string name) returns string => name);
@@ -397,9 +398,15 @@ isolated function attributesMd5(map<json> attributes) returns string {
         appendLengthPrefixed(buffer, name.toBytes());
         appendLengthPrefixed(buffer, attribute["DataType"].toString().toBytes());
         json stringValue = attribute["StringValue"];
+        json binaryValue = attribute["BinaryValue"];
         if stringValue is string {
             buffer.push(1);
             appendLengthPrefixed(buffer, stringValue.toBytes());
+        } else if binaryValue is string {
+            // The JSON protocol carries binary values base64-encoded
+            byte[]|error bytes = array:fromBase64(binaryValue);
+            buffer.push(2);
+            appendLengthPrefixed(buffer, bytes is byte[] ? bytes : []);
         }
     }
     return crypto:hashMd5(buffer).toBase16();

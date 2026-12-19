@@ -62,6 +62,7 @@ public final class Caller {
         if (ackMessage != null) {
             SqsTracingUtil.traceCallerSettlement(observerContext, observer, receiptHandle, callerObj);
         }
+        observer.operationStarted(receiptHandle);
         try {
             SqsClient client = (SqsClient) callerObj.getNativeData(NativeClientAdaptor.NATIVE_SQS_CLIENT);
             if (ackMessage != null) {
@@ -79,6 +80,8 @@ public final class Caller {
             String msg = "Failed to acknowledge message(s): "
                     + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
             return createError(msg, e);
+        } finally {
+            observer.operationFinished(receiptHandle);
         }
         return null;
     }

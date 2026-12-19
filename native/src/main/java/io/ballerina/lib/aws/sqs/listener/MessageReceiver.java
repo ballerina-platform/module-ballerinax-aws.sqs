@@ -16,6 +16,7 @@
 
 package io.ballerina.lib.aws.sqs.listener;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -97,12 +98,14 @@ public class MessageReceiver {
                 }
                 throw e;
             }
+            // Taken before anything else, so the visibility timeout is counted from when SQS handed the messages out
+            Instant receivedAt = observer.now();
             observer.polled(queueName, pollStart, null);
             if (!response.hasMessages())
                 return;
 
             for (Message message : response.messages()) {
-                observer.received(queueName, message, visibilityTimeout, Map.of());
+                observer.received(queueName, message, visibilityTimeout, Map.of(), receivedAt);
                 Semaphore semaphore = new Semaphore(0);
                 OnMsgCallback callback = new OnMsgCallback(semaphore);
                 messageDispatcher.dispatch(message, SqsTracingUtil.withoutAddedAttributes(message, traceAttributes),

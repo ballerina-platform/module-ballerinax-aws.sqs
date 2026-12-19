@@ -116,12 +116,20 @@ public final class SqsEventObserver {
 
     // Receipt handle to delivery, for each message handed out and not settled yet
     private final Map<String, Delivery> unsettled = new ConcurrentHashMap<>();
-    // Receipt handles whose fate close() or a visibility lapse already counted, so a late settlement of one of them
-    // is not counted again. Bounded; guarded by trackingLock.
-    private final Map<String, Boolean> counted = new LinkedHashMap<>(16, 0.75f, false) {
+    // Receipt handles whose fate is already counted (settled, lapsed or released on close) and when, oldest first, so
+    // a repeated or late settlement of one of them is not counted again. A record is kept for
+    // COUNTED_RETENTION whatever other receipts do; COUNTED_LIMIT only bounds memory. Guarded by trackingLock.
+    private final LinkedHashMap<String, Instant> counted = new LinkedHashMap<>();
+    // Receipt handles with a settlement or visibility change in progress: neither close() nor the expiry sweep
+    // decides their fate while SQS is still answering. Guarded by trackingLock.
+    private final Map<String, Integer> inProgress = new HashMap<>();
+    // Receipt handle to queue of messages received but not tracked because of the tracking limit, so that their lock
+    // loss is counted like a tracked message's, while a receipt handle that was never ours is not. Bounded; guarded
+    // by trackingLock.
+    private final LinkedHashMap<String, String> overflowed = new LinkedHashMap<>(16, 0.75f, false) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
-            return size() > SqsObservabilityConstants.MAX_TRACKED_MESSAGES;
+        protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > SqsObservabilityConstants.COUNTED_LIMIT;
         }
     };
     private final Object trackingLock = new Object();
@@ -258,13 +266,31 @@ public final class SqsEventObserver {
     }
 
     /**
+     * Returns the time on this observer's clock. Call it as soon as a receive returns, and pass it to
+     * {@link #received}, so that the visibility timeout is counted from when SQS handed the message out.
+     */
+    public Instant now() {
+        return clock.instant();
+    }
+
+    /**
+     * Records one message arriving, received now.
+     */
+    public void received(String destination, Message message, Integer visibilitySeconds,
+                         Map<String, String> handOutContext) {
+        received(destination, message, visibilitySeconds, handOutContext, null);
+    }
+
+    /**
      * Records one message arriving. It stays in flight until it is settled or its visibility timeout lapses.
      *
      * @param visibilitySeconds the visibility timeout the receive asked for, or {@code null} for the queue's own
      * @param handOutContext    the trace context of the span that received it, or an empty map
+     * @param receivedAt        when the receive returned, from {@link #now()}; {@code null} for now. A deadline
+     *                          that has already passed is expired by the next sweep.
      */
     public void received(String destination, Message message, Integer visibilitySeconds,
-                         Map<String, String> handOutContext) {
+                         Map<String, String> handOutContext, Instant receivedAt) {
         if (!enabled || message == null) {
             return;
         }
@@ -278,7 +304,8 @@ public final class SqsEventObserver {
                 return;
             }
             boolean inflight = visibilitySeconds != null;
-            Instant deadline = clock.instant().plus(inflight ? Duration.ofSeconds(Math.max(0, visibilitySeconds))
+            Instant start = receivedAt != null ? receivedAt : clock.instant();
+            Instant deadline = start.plus(inflight ? Duration.ofSeconds(Math.max(0, visibilitySeconds))
                     : MAX_VISIBILITY);
             track(message.receiptHandle(), new Delivery(destination, message.messageId(),
                     SqsTracingUtil.traceContextOf(message),
@@ -303,6 +330,7 @@ public final class SqsEventObserver {
                     && unsettled.size() >= SqsObservabilityConstants.MAX_TRACKED_MESSAGES
                     && !(delivery.inflight() && evictLinkOnlyDelivery())) {
                 warnTrackingLimit();
+                overflowed.put(receiptHandle, delivery.destination());
                 return;
             }
             Delivery previous = unsettled.put(receiptHandle, delivery);
@@ -362,6 +390,84 @@ public final class SqsEventObserver {
     }
 
     /**
+     * Records that a settlement or visibility change of a message is about to be sent. Until
+     * {@link #operationFinished} is called for it, neither closing nor a lapsed deadline decides the message's fate:
+     * SQS may already have deleted it or extended its visibility.
+     */
+    public void operationStarted(String receiptHandle) {
+        if (!enabled || receiptHandle == null) {
+            return;
+        }
+        synchronized (trackingLock) {
+            inProgress.merge(receiptHandle, 1, Integer::sum);
+        }
+    }
+
+    /**
+     * Records that a settlement or visibility change has completed, after {@link #settled} or
+     * {@link #visibilityChanged} has recorded its result. A message the operation left unsettled is released if the
+     * client or listener closed meanwhile, and expired at once if its deadline passed meanwhile.
+     */
+    public void operationFinished(String receiptHandle) {
+        if (!enabled || receiptHandle == null) {
+            return;
+        }
+        try {
+            synchronized (trackingLock) {
+                Integer pending = inProgress.get(receiptHandle);
+                if (pending == null) {
+                    return;
+                }
+                if (pending > 1) {
+                    inProgress.put(receiptHandle, pending - 1);
+                    return;
+                }
+                inProgress.remove(receiptHandle);
+                Delivery delivery = unsettled.get(receiptHandle);
+                if (delivery == null) {
+                    return;
+                }
+                if (closed) {
+                    unsettled.remove(receiptHandle);
+                    if (delivery.inflight()) {
+                        markCountedLocked(receiptHandle);
+                        reportSettled(delivery.destination(), SqsObservabilityConstants.OUTCOME_RELEASED, NONE, 1);
+                        reportInflight(delivery.destination(), -1);
+                    }
+                } else if (!delivery.deadline().isAfter(clock.instant())) {
+                    scheduleSweep(delivery.deadline());
+                }
+            }
+        } catch (Throwable t) {
+            log.debug("Failed to record a finished Amazon SQS operation", t);
+        }
+    }
+
+    // Called with trackingLock held
+    private boolean isCountedLocked(String receiptHandle) {
+        Instant countedAt = counted.get(receiptHandle);
+        return countedAt != null
+                && clock.instant().isBefore(countedAt.plus(SqsObservabilityConstants.COUNTED_RETENTION));
+    }
+
+    // Called with trackingLock held. Records are kept for COUNTED_RETENTION, oldest first; the limit only bounds
+    // memory under a settlement rate beyond what it was sized for.
+    private void markCountedLocked(String receiptHandle) {
+        Instant now = clock.instant();
+        counted.remove(receiptHandle);
+        counted.put(receiptHandle, now);
+        Instant oldestKept = now.minus(SqsObservabilityConstants.COUNTED_RETENTION);
+        var iterator = counted.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<String, Instant> eldest = iterator.next();
+            if (eldest.getValue().isAfter(oldestKept) && counted.size() <= SqsObservabilityConstants.COUNTED_LIMIT) {
+                break;
+            }
+            iterator.remove();
+        }
+    }
+
+    /**
      * Records a changeMessageVisibility with a timeout above zero, which moves the message's deadline.
      */
     public void visibilityChanged(String receiptHandle, long visibilitySeconds) {
@@ -401,23 +507,28 @@ public final class SqsEventObserver {
             }
             Delivery delivery;
             boolean alreadyCounted;
+            String overflowQueue;
             synchronized (trackingLock) {
                 delivery = unsettled.remove(receiptHandle);
+                overflowQueue = overflowed.remove(receiptHandle);
                 // A receipt handle is settled at most once: a repeated delete, or a delete after the visibility
-                // timeout lapsed or the client closed, is not counted again
-                alreadyCounted = delivery == null && counted.containsKey(receiptHandle);
-                if (!alreadyCounted && (error == null || delivery != null)) {
-                    counted.put(receiptHandle, Boolean.TRUE);
+                // timeout lapsed or the client closed, is not counted again. A lost lock is counted only for a
+                // message this observer received, tracked or beyond the tracking limit: SQS reports a receipt
+                // handle that was never valid the same way.
+                alreadyCounted = (delivery == null && isCountedLocked(receiptHandle))
+                        || (error != null && delivery == null && overflowQueue == null);
+                if (!alreadyCounted) {
+                    markCountedLocked(receiptHandle);
                 }
             }
             if (alreadyCounted) {
                 return;
             }
-            String queue = delivery != null ? delivery.destination() : destination;
+            String queue = delivery != null ? delivery.destination()
+                    : overflowQueue != null ? overflowQueue : destination;
             if (error == null) {
                 reportSettled(queue, outcome, NONE, 1);
-            } else if (delivery != null) {
-                // An untracked message whose receipt handle lapsed was counted when it lapsed, or is not ours
+            } else {
                 reportSettled(queue, SqsObservabilityConstants.OUTCOME_RELEASED,
                         SqsObservabilityConstants.REASON_LOCK_LOST, 1);
             }
@@ -468,7 +579,8 @@ public final class SqsEventObserver {
     /**
      * Records the client or listener being closed. Messages in flight are counted released: nothing will settle them
      * any more, and SQS delivers them again once their visibility timeout lapses. Messages kept for span links only
-     * were never in flight and are dropped without being counted.
+     * were never in flight and are dropped without being counted. A message whose delete or visibility change is
+     * still in progress is left to that operation, which counts what actually happened to it.
      */
     public void closed() {
         if (!enabled) {
@@ -485,8 +597,11 @@ public final class SqsEventObserver {
                 }
                 for (Map.Entry<String, Delivery> entry : unsettled.entrySet()) {
                     Delivery delivery = entry.getValue();
+                    if (inProgress.containsKey(entry.getKey())) {
+                        continue;
+                    }
                     if (unsettled.remove(entry.getKey(), delivery) && delivery.inflight()) {
-                        counted.put(entry.getKey(), Boolean.TRUE);
+                        markCountedLocked(entry.getKey());
                         releasedPerQueue.merge(delivery.destination(), 1, Integer::sum);
                         inflightPerQueue.merge(delivery.destination(), 1, Integer::sum);
                     }
@@ -507,9 +622,14 @@ public final class SqsEventObserver {
         synchronized (trackingLock) {
             for (Map.Entry<String, Delivery> entry : unsettled.entrySet()) {
                 Delivery delivery = entry.getValue();
+                // A message with a visibility change or delete in progress may no longer have this deadline;
+                // operationFinished schedules a sweep for it if it lapsed meanwhile
+                if (inProgress.containsKey(entry.getKey())) {
+                    continue;
+                }
                 if (delivery.deadline().isBefore(now) && unsettled.remove(entry.getKey(), delivery)
                         && delivery.inflight()) {
-                    counted.put(entry.getKey(), Boolean.TRUE);
+                    markCountedLocked(entry.getKey());
                     expiredPerQueue.merge(delivery.destination(), 1, Integer::sum);
                 }
             }
@@ -574,7 +694,7 @@ public final class SqsEventObserver {
 
     boolean isCounted(String receiptHandle) {
         synchronized (trackingLock) {
-            return counted.containsKey(receiptHandle);
+            return isCountedLocked(receiptHandle);
         }
     }
 

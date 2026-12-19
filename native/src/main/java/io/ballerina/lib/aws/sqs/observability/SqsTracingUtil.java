@@ -28,12 +28,17 @@ import io.opentelemetry.api.trace.StatusCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.core.SdkBytes;
+import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
 import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.MessageAttributeValue;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageBatchRequestEntry;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResponse;
+import software.amazon.awssdk.services.sqs.model.SendMessageBatchResultEntry;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
+import software.amazon.awssdk.services.sqs.model.SqsException;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -44,10 +49,10 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Function;
 
 import static io.ballerina.lib.aws.sqs.observability.SqsObservabilityConstants.NONE;
 
@@ -65,6 +70,9 @@ public final class SqsTracingUtil {
     private static final List<String> TRACE_ATTRIBUTES = List.of(SqsObservabilityConstants.TRACEPARENT,
             SqsObservabilityConstants.TRACESTATE, SqsObservabilityConstants.BAGGAGE);
     private static final String ATTRIBUTE_TYPE_STRING = "String";
+    // Error codes with which SQS rejects a batch, or a message in one, as too large
+    private static final Set<String> SIZE_ERROR_CODES = Set.of("BatchRequestTooLong",
+            "BatchRequestTooLongException", "MessageTooLong", "BatchEntryTooLong");
     // The handler observer context of a listener delivery, kept on the Caller passed to the handler
     private static final String NATIVE_HANDLER_CONTEXT = "SqsHandlerContext";
 
@@ -144,6 +152,157 @@ public final class SqsTracingUtil {
             log.debug("Failed to inject the trace context into an Amazon SQS batch", t);
             return request;
         }
+    }
+
+    /**
+     * Sends a message with its trace context, and sends it again without it when SQS rejects it as too large: the
+     * queue's {@code MaximumMessageSize} can be below the 1 MiB checked before injection, and the trace context must
+     * never make a message fail that would have been accepted without it. The attributes digest of the response
+     * covers the application's attributes only, as it would without tracing.
+     *
+     * @param sent     the request with the trace context, or {@code original} when nothing was injected
+     * @param original the request as the application built it
+     */
+    public static SendMessageResponse sendWithFallback(SendMessageRequest sent, SendMessageRequest original,
+                                                       Function<SendMessageRequest, SendMessageResponse> send) {
+        if (sent == original) {
+            return send.apply(original);
+        }
+        SendMessageResponse response;
+        try {
+            response = send.apply(sent);
+        } catch (RuntimeException e) {
+            if (!isSizeRejection(e)) {
+                throw e;
+            }
+            log.debug("Amazon SQS rejected a message with its trace context as too large; sending it without", e);
+            return send.apply(original);
+        }
+        try {
+            return response.toBuilder()
+                    .md5OfMessageAttributes(attributesMd5(original.messageAttributes())).build();
+        } catch (Throwable t) {
+            log.debug("Failed to restore the attributes digest of an Amazon SQS send", t);
+            return response;
+        }
+    }
+
+    /**
+     * Sends a batch with its trace context. When SQS rejects the whole batch as too large it is sent again without
+     * the trace context, and so are the entries it rejected as too large that the trace context had changed. The
+     * attributes digests of the successful entries cover the application's attributes only.
+     *
+     * @param sent     the request with the trace context, or {@code original} when nothing was injected
+     * @param original the request as the application built it
+     */
+    public static SendMessageBatchResponse sendBatchWithFallback(
+            SendMessageBatchRequest sent, SendMessageBatchRequest original,
+            Function<SendMessageBatchRequest, SendMessageBatchResponse> send) {
+        if (sent == original) {
+            return send.apply(original);
+        }
+        SendMessageBatchResponse response;
+        try {
+            response = send.apply(sent);
+        } catch (RuntimeException e) {
+            if (!isSizeRejection(e)) {
+                throw e;
+            }
+            log.debug("Amazon SQS rejected a batch with its trace context as too large; sending it without", e);
+            return send.apply(original);
+        }
+        Map<String, SendMessageBatchRequestEntry> originals = new HashMap<>();
+        for (SendMessageBatchRequestEntry entry : original.entries()) {
+            originals.put(entry.id(), entry);
+        }
+        Map<String, SendMessageBatchRequestEntry> traced = new HashMap<>();
+        for (SendMessageBatchRequestEntry entry : sent.entries()) {
+            traced.put(entry.id(), entry);
+        }
+        List<SendMessageBatchResultEntry> successful = new ArrayList<>();
+        for (SendMessageBatchResultEntry entry : response.successful()) {
+            successful.add(withApplicationDigest(entry, originals.get(entry.id()), traced.get(entry.id())));
+        }
+        List<BatchResultErrorEntry> failed = new ArrayList<>();
+        List<SendMessageBatchRequestEntry> resend = new ArrayList<>();
+        for (BatchResultErrorEntry entry : response.failed()) {
+            SendMessageBatchRequestEntry originalEntry = originals.get(entry.id());
+            if (originalEntry != null && originalEntry != traced.get(entry.id()) && isSizeRejection(entry)) {
+                resend.add(originalEntry);
+            } else {
+                failed.add(entry);
+            }
+        }
+        if (!resend.isEmpty()) {
+            try {
+                SendMessageBatchResponse retried = send.apply(original.toBuilder().entries(resend).build());
+                successful.addAll(retried.successful());
+                failed.addAll(retried.failed());
+            } catch (RuntimeException e) {
+                // The first attempt's results stand; the resent entries fail with the error of the resend
+                for (SendMessageBatchRequestEntry entry : resend) {
+                    failed.add(BatchResultErrorEntry.builder().id(entry.id()).code(errorCodeOf(e))
+                            .senderFault(true).message(e.getMessage()).build());
+                }
+            }
+        }
+        if (resend.isEmpty() && successful.equals(response.successful())) {
+            return response;
+        }
+        return response.toBuilder().successful(successful).failed(failed).build();
+    }
+
+    private static SendMessageBatchResultEntry withApplicationDigest(SendMessageBatchResultEntry entry,
+                                                                     SendMessageBatchRequestEntry original,
+                                                                     SendMessageBatchRequestEntry traced) {
+        if (original == null || original == traced) {
+            return entry;
+        }
+        try {
+            return entry.toBuilder().md5OfMessageAttributes(attributesMd5(original.messageAttributes())).build();
+        } catch (Throwable t) {
+            log.debug("Failed to restore the attributes digest of an Amazon SQS batch entry", t);
+            return entry;
+        }
+    }
+
+    /**
+     * Whether SQS rejected a send, or a whole batch, because the message or the batch is too large.
+     */
+    static boolean isSizeRejection(Throwable error) {
+        Throwable cause = error;
+        for (int depth = 0; cause != null && depth < 10; depth++) {
+            if (cause instanceof SqsException sqsException) {
+                String code = sqsException.awsErrorDetails() == null ? null
+                        : sqsException.awsErrorDetails().errorCode();
+                return isSizeRejection(code, sqsException.getMessage());
+            }
+            cause = cause.getCause();
+        }
+        return false;
+    }
+
+    static boolean isSizeRejection(BatchResultErrorEntry entry) {
+        return entry != null && isSizeRejection(entry.code(), entry.message());
+    }
+
+    private static boolean isSizeRejection(String code, String message) {
+        if (SIZE_ERROR_CODES.contains(code)) {
+            return true;
+        }
+        if (!"InvalidParameterValue".equals(code) && !"InvalidParameterValueException".equals(code)) {
+            return false;
+        }
+        String text = message == null ? "" : message.toLowerCase(java.util.Locale.ROOT);
+        return text.contains("shorter than") || text.contains("too long") || text.contains("maximum message size");
+    }
+
+    private static String errorCodeOf(Throwable error) {
+        if (error instanceof SqsException sqsException && sqsException.awsErrorDetails() != null
+                && sqsException.awsErrorDetails().errorCode() != null) {
+            return sqsException.awsErrorDetails().errorCode();
+        }
+        return error.getClass().getSimpleName();
     }
 
     /**
@@ -651,7 +810,8 @@ public final class SqsTracingUtil {
             if (name == null) {
                 continue;
             }
-            if ("all".equals(name.toLowerCase(Locale.ROOT)) || ".*".equals(name) || attribute.equals(name)) {
+            // Attribute names are case-sensitive: only All is the wildcard, ALL is an ordinary name
+            if ("All".equals(name) || ".*".equals(name) || attribute.equals(name)) {
                 return true;
             }
             if (name.endsWith(".*") && attribute.startsWith(name.substring(0, name.length() - 1))) {

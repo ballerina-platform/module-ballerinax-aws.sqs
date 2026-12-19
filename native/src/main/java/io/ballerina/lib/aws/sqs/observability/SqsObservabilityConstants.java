@@ -114,6 +114,10 @@ public final class SqsObservabilityConstants {
     static final String SERVICE_NAME = "aws.sqs";
     static final int MAX_SPAN_LINKS = 128;
     static final int MAX_TRACKED_MESSAGES = 10000;
+    // How long a counted receipt handle is remembered, so a repeated settlement is not counted again: the longest
+    // visibility timeout SQS allows. COUNTED_LIMIT bounds the memory this takes.
+    static final java.time.Duration COUNTED_RETENTION = java.time.Duration.ofHours(12);
+    static final int COUNTED_LIMIT = 100000;
 
     // Trace context carried as String message attributes. SQS allows at most ten attributes on a message.
     static final String TRACEPARENT = "traceparent";

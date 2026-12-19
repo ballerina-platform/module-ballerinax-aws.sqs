@@ -157,6 +157,7 @@ public final class MessageDispatcher {
         BSpan span = SqsTracingUtil.startAutoDeleteSpan(handlerContext, observer, queueName, msg);
         long startNanos = System.nanoTime();
         Throwable failure = null;
+        observer.operationStarted(msg.receiptHandle());
         try {
             SqsClient client = (SqsClient) bListener.getNativeData(NativeClientAdaptor.NATIVE_SQS_CLIENT);
             Caller.deleteMessage(client, queueUrl, msg.receiptHandle());
@@ -173,6 +174,7 @@ public final class MessageDispatcher {
             return CommonUtils.createError(errMsg, e);
         } finally {
             observer.autoSettled(queueName, msg.receiptHandle(), startNanos, failure);
+            observer.operationFinished(msg.receiptHandle());
             SqsTracingUtil.finishAutoDeleteSpan(span, failure);
         }
     }

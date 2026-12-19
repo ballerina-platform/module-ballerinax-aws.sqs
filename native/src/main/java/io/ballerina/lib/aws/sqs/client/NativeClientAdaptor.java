@@ -16,6 +16,7 @@
 
 package io.ballerina.lib.aws.sqs.client;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -167,10 +168,11 @@ public class NativeClientAdaptor {
             SendMessageRequest request = null;
             try {
                 request = SendMessageMapper.getNativeSendMessageRequest(queueUrl, messageBody, bConfig);
-                request = SqsTracingUtil.injectTraceContext(observerContext, request);
+                SendMessageRequest traced = SqsTracingUtil.injectTraceContext(observerContext, request);
                 SqsTracingUtil.tracePublish(observerContext, List.of(messageBody.getValue()),
                         request.messageGroupId());
-                SendMessageResponse response = sqsClient.sendMessage(request);
+                SendMessageResponse response = SqsTracingUtil.sendWithFallback(traced, request,
+                        sqsClient::sendMessage);
                 SqsTracingUtil.tracePublished(observerContext, response.messageId(), response.sequenceNumber());
                 observer.published(destination, 1, true,
                         observer.isEnabled() ? SqsEventObserver.sizeOf(request.messageBody()) : 0);
@@ -199,13 +201,14 @@ public class NativeClientAdaptor {
                 List<String> addedAttributes = tracedRequest == request ? List.of()
                         : SqsTracingUtil.addedTraceAttributes(request.messageAttributeNames());
                 ReceiveMessageResponse response = sqsClient.receiveMessage(tracedRequest);
+                Instant receivedAt = observer.now();
                 observer.linkState(true);
                 List<Message> messages = response.messages();
                 SqsTracingUtil.traceReceive(observerContext, messages);
                 Map<String, String> receiveContext = SqsTracingUtil.traceContextOfCall(observerContext);
                 List<Message> forApplication = new ArrayList<>(messages.size());
                 for (Message message : messages) {
-                    observer.received(destination, message, request.visibilityTimeout(), receiveContext);
+                    observer.received(destination, message, request.visibilityTimeout(), receiveContext, receivedAt);
                     forApplication.add(SqsTracingUtil.withoutAddedAttributes(message, addedAttributes));
                 }
                 if (!addedAttributes.isEmpty()) {
@@ -229,6 +232,7 @@ public class NativeClientAdaptor {
         SqsTracingUtil.traceSettlement(observerContext, observer, receiptHandle.getValue());
 
         return env.yieldAndRun(() -> {
+            observer.operationStarted(receiptHandle.getValue());
             try {
                 DeleteMessageRequest request = DeleteMessageRequest.builder()
                         .queueUrl(queueUrl.getValue())
@@ -247,6 +251,8 @@ public class NativeClientAdaptor {
                 observer.failed(e);
                 String msg = "Failed to delete message: " + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
+            } finally {
+                observer.operationFinished(receiptHandle.getValue());
             }
         });
     }
@@ -261,10 +267,11 @@ public class NativeClientAdaptor {
             SendMessageBatchRequest request = null;
             try {
                 request = SendMessageBatchMapper.getNativeSendMessageBatchRequest(queueurl, bEntries);
-                request = SqsTracingUtil.injectTraceContext(observerContext, request);
+                SendMessageBatchRequest traced = SqsTracingUtil.injectTraceContext(observerContext, request);
                 SqsTracingUtil.tracePublish(observerContext,
                         request.entries().stream().map(SendMessageBatchRequestEntry::messageBody).toList(), null);
-                SendMessageBatchResponse response = sqsClient.sendMessageBatch(request);
+                SendMessageBatchResponse response = SqsTracingUtil.sendBatchWithFallback(traced, request,
+                        sqsClient::sendMessageBatch);
                 long bytes = 0;
                 if (observer.isEnabled()) {
                     Map<String, String> bodies = new HashMap<>();
@@ -303,6 +310,7 @@ public class NativeClientAdaptor {
                 if (observer.isEnabled()) {
                     for (DeleteMessageBatchRequestEntry entry : request.entries()) {
                         receiptHandles.put(entry.id(), entry.receiptHandle());
+                        observer.operationStarted(entry.receiptHandle());
                     }
                     SqsTracingUtil.traceBatchSettlement(observerContext, observer,
                             List.copyOf(receiptHandles.values()));
@@ -331,6 +339,12 @@ public class NativeClientAdaptor {
                 String msg = "Failed to delete batch message: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
+            } finally {
+                if (request != null && observer.isEnabled()) {
+                    for (DeleteMessageBatchRequestEntry entry : request.entries()) {
+                        observer.operationFinished(entry.receiptHandle());
+                    }
+                }
             }
         });
     }
@@ -483,6 +497,7 @@ public class NativeClientAdaptor {
         }
 
         return env.yieldAndRun(() -> {
+            observer.operationStarted(receiptHandle.getValue());
             try {
                 ChangeMessageVisibilityRequest request = ChangeMessageVisibilityRequest.builder()
                         .queueUrl(queueUrl.getValue())
@@ -511,6 +526,8 @@ public class NativeClientAdaptor {
                 String msg = "Failed to change message visibility: "
                         + Objects.requireNonNullElse(e.getMessage(), "Unknown error");
                 return CommonUtils.createError(msg, e);
+            } finally {
+                observer.operationFinished(receiptHandle.getValue());
             }
         });
     }
