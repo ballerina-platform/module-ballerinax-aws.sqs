@@ -691,6 +691,53 @@ public class SqsObservabilityTest {
     }
 
     @Test
+    public void testSettlementRecordIsKeptThroughRetentionBeyondTheLimit() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        observer.settled("orders", "r1", "accepted", null);
+        Assert.assertEquals(observer.countedOverflowBuckets(), 0, "the filter exists only once the limit is reached");
+        for (int i = 0; i < SqsObservabilityConstants.COUNTED_LIMIT + 5; i++) {
+            observer.settled("orders", "other" + i, "accepted", null);
+        }
+        Assert.assertEquals(observer.countedOverflowBuckets(), 1);
+        long before = observer.settledCount();
+        // r1 was pushed out of the exact record by the limit, but is still within its retention period
+        observer.settled("orders", "r1", "accepted", null);
+        Assert.assertEquals(observer.settledCount(), before, "r1 was already counted");
+        Assert.assertTrue(observer.isCounted("r1"));
+        // A receipt handle never settled is still counted
+        observer.settled("orders", "fresh", "accepted", null);
+        Assert.assertEquals(observer.settledCount(), before + 1);
+        // Once the retention period has passed, the record is gone from the filter too
+        clock.advance(SqsObservabilityConstants.COUNTED_RETENTION
+                .plus(SqsObservabilityConstants.COUNTED_FILTER_BUCKET).plusSeconds(1));
+        Assert.assertFalse(observer.isCounted("r1"));
+    }
+
+    @Test
+    public void testReceiptFilter() {
+        Instant start = Instant.parse("2026-01-01T00:30:00Z");
+        SqsReceiptFilter filter = new SqsReceiptFilter(Duration.ofHours(12), Duration.ofHours(1), 1 << 16);
+        Assert.assertFalse(filter.mightContain("r1", start), "an empty filter contains nothing");
+        filter.add("r1", start, start);
+        Assert.assertTrue(filter.mightContain("r1", start));
+        Assert.assertTrue(filter.mightContain("r1", start.plus(Duration.ofHours(12))),
+                "kept for at least the retention period");
+        int falsePositives = 0;
+        for (int i = 0; i < 1000; i++) {
+            if (filter.mightContain("never-added-" + i, start)) {
+                falsePositives++;
+            }
+        }
+        Assert.assertTrue(falsePositives < 5, falsePositives + " false positives in a nearly empty filter");
+        Assert.assertFalse(filter.mightContain("r1", start.plus(Duration.ofHours(14))));
+        Assert.assertEquals(filter.bucketCount(), 0, "expired buckets are dropped");
+        // A handle counted longer ago than the retention period is not added
+        filter.add("old", start, start.plus(Duration.ofHours(14)));
+        Assert.assertEquals(filter.bucketCount(), 0);
+    }
+
+    @Test
     public void testSettlementRecordExpiresAfterRetention() {
         MutableClock clock = new MutableClock();
         SqsEventObserver observer = observer(clock);

@@ -118,6 +118,11 @@ public final class SqsObservabilityConstants {
     // visibility timeout SQS allows. COUNTED_LIMIT bounds the memory this takes.
     static final java.time.Duration COUNTED_RETENTION = java.time.Duration.ofHours(12);
     static final int COUNTED_LIMIT = 100000;
+    // Beyond COUNTED_LIMIT, counted receipt handles are kept for the rest of COUNTED_RETENTION in hourly Bloom
+    // filters of 2^21 bits (256 KiB) each: at most 13 of them, about 3.3 MiB, with a false positive rate near 1%
+    // at about 200,000 handles an hour
+    static final java.time.Duration COUNTED_FILTER_BUCKET = java.time.Duration.ofHours(1);
+    static final int COUNTED_FILTER_BITS = 1 << 21;
 
     // Trace context carried as String message attributes. SQS allows at most ten attributes on a message.
     static final String TRACEPARENT = "traceparent";

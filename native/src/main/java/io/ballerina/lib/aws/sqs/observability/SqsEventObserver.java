@@ -117,9 +117,13 @@ public final class SqsEventObserver {
     // Receipt handle to delivery, for each message handed out and not settled yet
     private final Map<String, Delivery> unsettled = new ConcurrentHashMap<>();
     // Receipt handles whose fate is already counted (settled, lapsed or released on close) and when, oldest first, so
-    // a repeated or late settlement of one of them is not counted again. A record is kept for
-    // COUNTED_RETENTION whatever other receipts do; COUNTED_LIMIT only bounds memory. Guarded by trackingLock.
+    // a repeated or late settlement of one of them is not counted again. A record is kept for COUNTED_RETENTION
+    // whatever other receipts do: beyond COUNTED_LIMIT records it moves to countedOverflow for the rest of that time.
+    // Guarded by trackingLock.
     private final LinkedHashMap<String, Instant> counted = new LinkedHashMap<>();
+    // Counted receipt handles pushed out of `counted` by its limit before their retention ended; null until then.
+    // Guarded by trackingLock.
+    private SqsReceiptFilter countedOverflow;
     // Receipt handles with a settlement or visibility change in progress: neither close() nor the expiry sweep
     // decides their fate while SQS is still answering. Guarded by trackingLock.
     private final Map<String, Integer> inProgress = new HashMap<>();
@@ -445,13 +449,18 @@ public final class SqsEventObserver {
 
     // Called with trackingLock held
     private boolean isCountedLocked(String receiptHandle) {
+        Instant now = clock.instant();
         Instant countedAt = counted.get(receiptHandle);
-        return countedAt != null
-                && clock.instant().isBefore(countedAt.plus(SqsObservabilityConstants.COUNTED_RETENTION));
+        if (countedAt != null) {
+            return now.isBefore(countedAt.plus(SqsObservabilityConstants.COUNTED_RETENTION));
+        }
+        return countedOverflow != null && countedOverflow.mightContain(receiptHandle, now);
     }
 
-    // Called with trackingLock held. Records are kept for COUNTED_RETENTION, oldest first; the limit only bounds
-    // memory under a settlement rate beyond what it was sized for.
+    // Called with trackingLock held. Records are kept exactly for COUNTED_RETENTION, oldest first, up to
+    // COUNTED_LIMIT. A record pushed out by the limit before its retention ends moves to a fixed-size filter that
+    // keeps it for the rest of the retention period, so suppression never ends early; the filter is created only
+    // when the limit is first reached.
     private void markCountedLocked(String receiptHandle) {
         Instant now = clock.instant();
         counted.remove(receiptHandle);
@@ -460,10 +469,25 @@ public final class SqsEventObserver {
         var iterator = counted.entrySet().iterator();
         while (iterator.hasNext()) {
             Map.Entry<String, Instant> eldest = iterator.next();
-            if (eldest.getValue().isAfter(oldestKept) && counted.size() <= SqsObservabilityConstants.COUNTED_LIMIT) {
+            boolean retained = eldest.getValue().isAfter(oldestKept);
+            if (retained && counted.size() <= SqsObservabilityConstants.COUNTED_LIMIT) {
                 break;
             }
+            if (retained) {
+                if (countedOverflow == null) {
+                    countedOverflow = new SqsReceiptFilter(SqsObservabilityConstants.COUNTED_RETENTION,
+                            SqsObservabilityConstants.COUNTED_FILTER_BUCKET,
+                            SqsObservabilityConstants.COUNTED_FILTER_BITS);
+                }
+                countedOverflow.add(eldest.getKey(), eldest.getValue(), now);
+            }
             iterator.remove();
+        }
+    }
+
+    int countedOverflowBuckets() {
+        synchronized (trackingLock) {
+            return countedOverflow == null ? 0 : countedOverflow.bucketCount();
         }
     }
 
