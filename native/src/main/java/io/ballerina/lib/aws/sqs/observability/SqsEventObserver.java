@@ -98,12 +98,23 @@ public final class SqsEventObserver {
      * @param handOutContext the trace context of the receive span that handed the message out, empty when unknown
      * @param deadline       when the visibility timeout lapses and SQS delivers the message again
      * @param inflight       whether the deadline is known, so the message counts in {@code event_inprogress}
+     * @param extendedAt     when a changeMessageVisibility set the deadline, or {@code null} if a receive set it
      */
     record Delivery(String destination, String messageId, Map<String, String> publishContext,
-                    Map<String, String> handOutContext, Instant deadline, boolean inflight) {
+                    Map<String, String> handOutContext, Instant deadline, boolean inflight, Instant extendedAt) {
 
-        Delivery withDeadline(Instant newDeadline) {
-            return new Delivery(destination, messageId, publishContext, handOutContext, newDeadline, true);
+        Delivery(String destination, String messageId, Map<String, String> publishContext,
+                 Map<String, String> handOutContext, Instant deadline, boolean inflight) {
+            this(destination, messageId, publishContext, handOutContext, deadline, inflight, null);
+        }
+
+        Delivery withDeadline(Instant newDeadline, Instant setAt) {
+            return new Delivery(destination, messageId, publishContext, handOutContext, newDeadline, true, setAt);
+        }
+
+        // Whether a visibility change recorded after the given receive set this deadline, which then stands
+        boolean extendedAfter(Instant receivedAt) {
+            return extendedAt != null && receivedAt != null && extendedAt.isAfter(receivedAt);
         }
     }
 
@@ -311,15 +322,10 @@ public final class SqsEventObserver {
             Instant start = receivedAt != null ? receivedAt : clock.instant();
             Instant deadline = start.plus(inflight ? Duration.ofSeconds(Math.max(0, visibilitySeconds))
                     : MAX_VISIBILITY);
-            if (inflight && !deadline.isAfter(clock.instant())
-                    && expiredOnArrival(message.receiptHandle(), destination)) {
-                // The visibility timeout lapsed before the receive could be recorded: SQS already makes the message
-                // visible again, so it is released at once and never shown in flight
-                return;
-            }
-            track(message.receiptHandle(), new Delivery(destination, message.messageId(),
+            arrive(message.receiptHandle(), new Delivery(destination, message.messageId(),
                     SqsTracingUtil.traceContextOf(message),
-                    handOutContext == null ? Map.of() : Map.copyOf(handOutContext), deadline, inflight));
+                    handOutContext == null ? Map.of() : Map.copyOf(handOutContext), deadline, inflight),
+                    receivedAt, inflight && !deadline.isAfter(clock.instant()));
         } catch (Throwable t) {
             log.debug("Failed to record an Amazon SQS receive", t);
         }
@@ -332,28 +338,73 @@ public final class SqsEventObserver {
      * settlement span has no links). The first time this happens it is logged as a warning.
      */
     void track(String receiptHandle, Delivery delivery) {
+        arrive(receiptHandle, delivery, null, false);
+    }
+
+    /**
+     * Records a delivery in one step under the tracking lock, so that no settlement can come between deciding what
+     * to do with it and doing it. A FIFO receive retry can return a receipt handle again, and its response can be
+     * recorded late, so:
+     * <ul>
+     *   <li>a receipt handle already counted (settled, lapsed or released) is not tracked again;</li>
+     *   <li>a tracked delivery whose visibility was extended after this receive keeps its extended deadline;</li>
+     *   <li>a delivery whose deadline passed before it was recorded is released at once, unless a delete or
+     *       visibility change of it is in progress, which then decides its fate as it does for the sweep.</li>
+     * </ul>
+     *
+     * @param receivedAt when the receive returned, or {@code null}
+     * @param lapsed     whether the delivery's deadline had already passed when it was recorded
+     */
+    private void arrive(String receiptHandle, Delivery delivery, Instant receivedAt, boolean lapsed) {
         synchronized (trackingLock) {
-            if (closed) {
+            if (closed || isExactlyCountedLocked(receiptHandle)) {
                 return;
             }
-            if (!unsettled.containsKey(receiptHandle)
-                    && unsettled.size() >= SqsObservabilityConstants.MAX_TRACKED_MESSAGES
-                    && !(delivery.inflight() && evictLinkOnlyDelivery())) {
-                warnTrackingLimit();
-                overflowed.put(receiptHandle, delivery.destination());
+            Delivery existing = unsettled.get(receiptHandle);
+            if (existing != null && existing.extendedAfter(receivedAt)) {
                 return;
             }
-            Delivery previous = unsettled.put(receiptHandle, delivery);
-            counted.remove(receiptHandle);
-            overflowed.remove(receiptHandle);
-            if (previous != null && previous.inflight()) {
-                reportInflight(previous.destination(), -1);
+            if (lapsed && !inProgress.containsKey(receiptHandle)) {
+                releaseOnArrivalLocked(receiptHandle, existing != null ? existing : delivery);
+                return;
             }
-            if (delivery.inflight()) {
-                reportInflight(delivery.destination(), 1);
-            }
-            scheduleSweep(delivery.deadline());
+            trackLocked(receiptHandle, delivery);
         }
+    }
+
+    // Called with trackingLock held. The visibility timeout lapsed before the receive could be recorded: SQS already
+    // makes the message visible again, so it is released at once, never shown in flight, and any pending record of
+    // the same receipt handle is consumed.
+    private void releaseOnArrivalLocked(String receiptHandle, Delivery delivery) {
+        Delivery existing = unsettled.remove(receiptHandle);
+        overflowed.remove(receiptHandle);
+        markCountedLocked(receiptHandle);
+        if (existing != null && existing.inflight()) {
+            reportInflight(existing.destination(), -1);
+        }
+        reportSettled(delivery.destination(), SqsObservabilityConstants.OUTCOME_RELEASED,
+                SqsObservabilityConstants.REASON_LOCK_LOST, 1);
+    }
+
+    // Called with trackingLock held
+    private void trackLocked(String receiptHandle, Delivery delivery) {
+        if (!unsettled.containsKey(receiptHandle)
+                && unsettled.size() >= SqsObservabilityConstants.MAX_TRACKED_MESSAGES
+                && !(delivery.inflight() && evictLinkOnlyDelivery())) {
+            warnTrackingLimit();
+            overflowed.put(receiptHandle, delivery.destination());
+            return;
+        }
+        Delivery previous = unsettled.put(receiptHandle, delivery);
+        counted.remove(receiptHandle);
+        overflowed.remove(receiptHandle);
+        if (previous != null && previous.inflight()) {
+            reportInflight(previous.destination(), -1);
+        }
+        if (delivery.inflight()) {
+            reportInflight(delivery.destination(), 1);
+        }
+        scheduleSweep(delivery.deadline());
     }
 
     // Called with trackingLock held
@@ -367,36 +418,6 @@ public final class SqsEventObserver {
             }
         }
         return false;
-    }
-
-    /**
-     * Releases a receipt whose deadline had already passed when its receive was recorded, consuming any pending
-     * record of the same receipt handle (a FIFO receive retry can return it again). Returns {@code false}, leaving
-     * the receipt to normal tracking, when a delete or visibility change of it is in progress: like the sweep, that
-     * operation decides its fate.
-     */
-    private boolean expiredOnArrival(String receiptHandle, String destination) {
-        boolean count;
-        Delivery existing;
-        synchronized (trackingLock) {
-            if (inProgress.containsKey(receiptHandle)) {
-                return false;
-            }
-            existing = unsettled.remove(receiptHandle);
-            boolean pending = overflowed.remove(receiptHandle) != null || existing != null;
-            count = !closed && (pending || !isExactlyCountedLocked(receiptHandle));
-            if (count) {
-                markCountedLocked(receiptHandle);
-            }
-            if (existing != null && existing.inflight()) {
-                reportInflight(existing.destination(), -1);
-            }
-        }
-        if (count) {
-            reportSettled(existing != null ? existing.destination() : destination,
-                    SqsObservabilityConstants.OUTCOME_RELEASED, SqsObservabilityConstants.REASON_LOCK_LOST, 1);
-        }
-        return true;
     }
 
     // Called with trackingLock held
@@ -552,7 +573,7 @@ public final class SqsEventObserver {
                 if (current == null) {
                     return;
                 }
-                unsettled.put(receiptHandle, current.withDeadline(deadline));
+                unsettled.put(receiptHandle, current.withDeadline(deadline, clock.instant()));
                 if (!current.inflight()) {
                     reportInflight(current.destination(), 1);
                 }

@@ -711,6 +711,47 @@ public class SqsObservabilityTest {
     }
 
     @Test
+    public void testArrivalAfterSettlementInProgressIsNotTrackedAgain() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        observer.received("orders", message("r1", "m1"), 30, Map.of());
+        Instant retryReceivedAt = observer.now();
+        // The delete is sent and SQS accepts it, then the late FIFO retry response for r1 is recorded, lapsed,
+        // before the delete call returns
+        observer.operationStarted("r1");
+        observer.settled("orders", "r1", "accepted", null);
+        clock.advance(Duration.ofSeconds(2));
+        observer.received("orders", message("r1", "m1"), 1, Map.of(), retryReceivedAt);
+        Assert.assertNull(observer.delivery("r1"), "an accepted receipt is not tracked again");
+        observer.operationFinished("r1");
+        observer.expireLapsedDeliveries();
+        Assert.assertEquals(observer.settledCount(), 1, "accepted once, never released as well");
+        Assert.assertEquals(observer.inflight(), 0);
+    }
+
+    @Test
+    public void testLateReceiveKeepsExtendedDeadline() {
+        MutableClock clock = new MutableClock();
+        SqsEventObserver observer = observer(clock);
+        Instant firstReceivedAt = observer.now();
+        observer.received("orders", message("r1", "m1"), 30, Map.of(), firstReceivedAt);
+        clock.advance(Duration.ofSeconds(2));
+        Instant retryReceivedAt = observer.now();
+        // The application extends the visibility, then the earlier FIFO retry response is recorded
+        clock.advance(Duration.ofSeconds(3));
+        observer.visibilityChanged("r1", 300);
+        Instant extended = observer.delivery("r1").deadline();
+        clock.advance(Duration.ofSeconds(5));
+        observer.received("orders", message("r1", "m1"), 30, Map.of(), retryReceivedAt);
+        Assert.assertEquals(observer.delivery("r1").deadline(), extended, "the later extension stands");
+        // Even a retry response recorded after its own deadline does not release the extended message
+        observer.received("orders", message("r1", "m1"), 1, Map.of(), retryReceivedAt);
+        Assert.assertEquals(observer.delivery("r1").deadline(), extended);
+        Assert.assertEquals(observer.settledCount(), 0);
+        Assert.assertEquals(observer.inflight(), 1);
+    }
+
+    @Test
     public void testExpiredArrivalConsumesPendingRecords() {
         MutableClock clock = new MutableClock();
         SqsEventObserver observer = observer(clock);
