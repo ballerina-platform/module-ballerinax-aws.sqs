@@ -23,6 +23,8 @@ import io.ballerina.runtime.api.values.BError;
 import io.ballerina.runtime.api.values.BMap;
 import io.ballerina.runtime.api.values.BString;
 
+import java.time.Duration;
+
 /**
  * {@code CommonUtils} Contains the common utility functions for the Ballerina
  * AWS SQS Client
@@ -31,6 +33,13 @@ import io.ballerina.runtime.api.values.BString;
 public final class CommonUtils {
 
     private static final String ERROR = "Error";
+
+    /**
+     * The least amount by which the client timeout must exceed a long-poll wait time. A long-poll response
+     * arrives only after the full wait time plus the network round trip, so a timeout with no headroom would
+     * expire on most empty polls.
+     */
+    public static final Duration TIMEOUT_MARGIN = Duration.ofSeconds(1);
 
     private CommonUtils() {
     }

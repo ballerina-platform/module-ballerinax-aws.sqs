@@ -159,6 +159,11 @@ function newStubListener(decimal? timeout, int waitTime) returns Listener|Error 
 function testListenerTimeoutNotAboveWaitTimeFailsAtInit() {
     Listener|Error equal = newStubListener(20, 20);
     test:assertTrue(equal is Error, "a timeout equal to the wait time must fail at init");
+    Listener|Error belowMargin = newStubListener(20.5, 20);
+    test:assertTrue(belowMargin is Error, "a timeout less than 1s above the wait time must fail at init");
+    if belowMargin is Error {
+        test:assertTrue(belowMargin.message().includes("at least 1 second more"), belowMargin.message());
+    }
     Listener|Error below = newStubListener(5, 20);
     test:assertTrue(below is Error, "a timeout below the wait time must fail at init");
     if below is Error {
@@ -170,6 +175,8 @@ function testListenerTimeoutNotAboveWaitTimeFailsAtInit() {
 function testListenerTimeoutAboveWaitTimeAcceptedAtInit() returns error? {
     Listener withTimeout = check newStubListener(21, 20);
     check withTimeout.immediateStop();
+    Listener longerTimeout = check newStubListener(25, 20);
+    check longerTimeout.immediateStop();
     Listener withoutTimeout = check newStubListener((), 20);
     check withoutTimeout.immediateStop();
 }
@@ -219,27 +226,33 @@ function testReceiveWaitTimeBelowTimeoutIsSent() returns error? {
     if result is Error {
         test:assertFalse(result.message().includes("'waitTimeSeconds'"), result.message());
     }
+    // Exactly 1s of headroom is enough.
+    result = sqsClient->receiveMessage(STUB_QUEUE_URL, waitTimeSeconds = 4);
+    if result is Error {
+        test:assertFalse(result.message().includes("'waitTimeSeconds'"), result.message());
+    }
     check sqsClient->close();
 }
 
 @test:Config {groups: ["client-settings"]}
 function testTimeoutComparedAtMillisecondPrecision() returns error? {
-    // The SDK applies the timeout in whole milliseconds, so 20.0001 seconds takes effect as exactly 20 seconds.
-    Listener|Error subMillisecond = newStubListener(20.0001, 20);
-    test:assertTrue(subMillisecond is Error, "a timeout within a millisecond of the wait time must fail at init");
-    Listener oneMillisecond = check newStubListener(20.001, 20);
+    // The SDK applies the timeout in whole milliseconds, so 20.9999 seconds takes effect as 20.999 seconds,
+    // which is a millisecond short of the 1 second margin over the wait time.
+    Listener|Error subMillisecond = newStubListener(20.9999, 20);
+    test:assertTrue(subMillisecond is Error, "a timeout a millisecond short of the margin must fail at init");
+    Listener oneMillisecond = check newStubListener(21.001, 20);
     check oneMillisecond.immediateStop();
 
-    Client sqsClient = check newStubClientWithTimeout(5.0001);
+    Client sqsClient = check newStubClientWithTimeout(5.9999);
     Message[]|Error result = sqsClient->receiveMessage(STUB_QUEUE_URL, waitTimeSeconds = 5);
     test:assertTrue(result is Error && result.message().includes("'waitTimeSeconds'"),
-            "a wait time within a millisecond of the timeout must fail before sending");
+            "a timeout a millisecond short of the margin must fail before sending");
     check sqsClient->close();
 
-    // The shared library rounds to nanoseconds first, so 5.0009999996 seconds takes effect as 5001 milliseconds.
-    Listener roundedUp = check newStubListener(5.0009999996, 5);
+    // The shared library rounds to nanoseconds first, so 5.9999999996 seconds takes effect as 6000 milliseconds.
+    Listener roundedUp = check newStubListener(5.9999999996, 5);
     check roundedUp.immediateStop();
-    Client roundedUpClient = check newStubClientWithTimeout(5.0009999996);
+    Client roundedUpClient = check newStubClientWithTimeout(5.9999999996);
     Message[]|Error sent = roundedUpClient->receiveMessage(STUB_QUEUE_URL, waitTimeSeconds = 5);
     if sent is Error {
         test:assertFalse(sent.message().includes("'waitTimeSeconds'"), sent.message());

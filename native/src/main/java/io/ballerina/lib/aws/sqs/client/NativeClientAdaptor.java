@@ -215,7 +215,8 @@ public class NativeClientAdaptor {
     /**
      * Describes why a long-poll receive cannot complete within the client timeout, or returns null if it can.
      * The timeout bounds the socket read, and the receive holds the connection open for the whole wait time,
-     * so a call with a wait time that is not below the timeout would only fail with a generic timeout error.
+     * plus the network round trip, so a call whose timeout does not exceed the wait time by at least
+     * {@link CommonUtils#TIMEOUT_MARGIN} would only fail with a generic timeout error.
      */
     private static String waitTimeConflict(BObject bClient, BMap<BString, Object> bConfig) {
         if (!(bClient.getNativeData(NATIVE_CLIENT_TIMEOUT) instanceof Duration timeout)
@@ -223,12 +224,13 @@ public class NativeClientAdaptor {
             return null;
         }
         long waitTimeSeconds = bConfig.getIntValue(WAIT_TIME_SECONDS);
-        if (timeout.compareTo(Duration.ofSeconds(waitTimeSeconds)) > 0) {
+        if (timeout.compareTo(Duration.ofSeconds(waitTimeSeconds).plus(CommonUtils.TIMEOUT_MARGIN)) >= 0) {
             return null;
         }
-        return "Invalid configuration: 'waitTimeSeconds' (" + waitTimeSeconds + " seconds) must be less than "
-                + "the client 'timeout' (" + timeout.toMillis() / 1000.0 + " seconds), as the timeout bounds "
-                + "the long-poll receive";
+        return "Invalid configuration: 'waitTimeSeconds' (" + waitTimeSeconds + " seconds) must be at least "
+                + CommonUtils.TIMEOUT_MARGIN.toSeconds() + " second less than the client 'timeout' ("
+                + timeout.toMillis() / 1000.0 + " seconds), as a long-poll response arrives only after the "
+                + "full wait plus the network round trip";
     }
 
     public static Object deleteMessage(Environment env, BObject bClient, BString queueUrl, BString receiptHandle) {

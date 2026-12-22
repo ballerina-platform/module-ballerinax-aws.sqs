@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-// The client timeout bounds the socket read, so it has to exceed the long-poll wait time.
+// The client timeout bounds the socket read, so it has to exceed the long-poll wait time by a 1 second margin.
 class PollingConfigTimeoutTest {
 
     private static final PollingConfig WAIT_20 = new PollingConfig(1.0, 20, 30);
@@ -39,7 +39,17 @@ class PollingConfigTimeoutTest {
     @Test
     void timeoutAboveTheWaitTimeIsAccepted() {
         assertNull(WAIT_20.timeoutConflict(Duration.ofSeconds(21)));
-        assertNull(WAIT_20.timeoutConflict(Duration.ofMillis(20001)));
+        assertNull(WAIT_20.timeoutConflict(Duration.ofMillis(21001)));
+        assertNull(WAIT_20.timeoutConflict(Duration.ofSeconds(25)));
+    }
+
+    @Test
+    void timeoutLessThanTheMarginAboveTheWaitTimeIsRejected() {
+        String conflict = WAIT_20.timeoutConflict(Duration.ofMillis(20500));
+        assertNotNull(conflict);
+        assertTrue(conflict.contains("at least 1 second more"), conflict);
+        assertNotNull(WAIT_20.timeoutConflict(Duration.ofMillis(20100)));
+        assertNotNull(WAIT_20.timeoutConflict(Duration.ofMillis(20999)));
     }
 
     @Test
@@ -55,7 +65,8 @@ class PollingConfigTimeoutTest {
     }
 
     @Test
-    void zeroWaitTimeAcceptsAnyPositiveTimeout() {
-        assertNull(new PollingConfig(1.0, 0, 30).timeoutConflict(Duration.ofMillis(1)));
+    void zeroWaitTimeStillNeedsTheMargin() {
+        assertNull(new PollingConfig(1.0, 0, 30).timeoutConflict(Duration.ofSeconds(1)));
+        assertNotNull(new PollingConfig(1.0, 0, 30).timeoutConflict(Duration.ofMillis(999)));
     }
 }

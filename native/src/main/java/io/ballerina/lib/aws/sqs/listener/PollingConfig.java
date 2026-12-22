@@ -69,14 +69,16 @@ public record PollingConfig(
     /**
      * Describes why a client timeout cannot be used with this wait time, or returns null if it can.
      * The timeout bounds the socket read, and a long-poll receive holds the connection open for the whole
-     * wait time, so the timeout has to exceed it. A null timeout (not configured) is always fine.
+     * wait time plus the network round trip, so the timeout has to exceed it by at least
+     * {@link CommonUtils#TIMEOUT_MARGIN}. A null timeout (not configured) is always fine.
      */
     String timeoutConflict(Duration timeout) {
-        if (timeout == null || timeout.compareTo(Duration.ofSeconds(waitTime)) > 0) {
+        if (timeout == null || timeout.compareTo(Duration.ofSeconds(waitTime).plus(CommonUtils.TIMEOUT_MARGIN)) >= 0) {
             return null;
         }
-        return "Invalid configuration: 'timeout' (" + timeout.toMillis() / 1000.0 + " seconds) must be greater than "
-                + "the polling 'waitTime' (" + waitTime + " seconds), as the timeout bounds the long-poll receive";
+        return "Invalid configuration: 'timeout' (" + timeout.toMillis() / 1000.0 + " seconds) must be at least "
+                + CommonUtils.TIMEOUT_MARGIN.toSeconds() + " second more than the polling 'waitTime' (" + waitTime
+                + " seconds), as a long-poll response arrives only after the full wait plus the network round trip";
     }
 
     /**
