@@ -139,9 +139,6 @@ dependencies {
     externalJars(group: 'org.reactivestreams', name: 'reactive-streams', version: "${reactiveStreamsVersion}") {
         transitive = false
     }
-    externalJars(group: 'commons-codec', name: 'commons-codec', version: "${commonsCodecVersion}") {
-        transitive = false
-    }
 }
 
 
@@ -153,7 +150,6 @@ task updateTomlFiles {
         newConfig = newConfig.replace("@apache.httpcore.version@", project.apacheHttpCoreVersion)
         newConfig = newConfig.replace("@apache.httpclient.version@", project.apacheHttpClientVersion)
         newConfig = newConfig.replace("@reactivestreams.version@", project.reactiveStreamsVersion)
-        newConfig = newConfig.replace("@commons.codec.version@", project.commonsCodecVersion)
         ballerinaTomlFile.text = newConfig
     }
 }
