@@ -28,15 +28,15 @@ import ballerinax/aws.auth;
 # + endpoint - Optional endpoint options: FIPS/dualstack variants, or a custom
 # endpoint override (e.g. LocalStack, VPC interface endpoints)
 public type ConnectionConfig record {|
+    auth:AuthConfig auth;
+    aws:Region|string region;
+    aws:EndpointConfig endpoint?;
     // Shared client settings: proxy, secureSocket, timeout, retryConfig and poolConfig
     *aws:ClientConfig;
     # Client settings for the STS and SSO calls of the credential provider (assume-role, web identity and IAM Identity
     # Center), used as given instead of the settings above. When it is not set, those calls use the settings above.
     # Used only for the assume-role, web identity and IAM Identity Center credentials set in `auth`
     aws:ClientConfig credentialProviderConfig?;
-    auth:AuthConfig auth;
-    aws:Region|string region;
-    aws:EndpointConfig endpoint?;
 |};
 
 # Contains response details returned by the `sendMessage` API.
